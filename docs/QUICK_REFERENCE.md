@@ -73,3 +73,10 @@ junction target).
 ---
 
 **Last Updated**: 2026-06-22
+
+## Optional wildcard joins
+
+`[[join:__category/one__|__category/two__]]` expands the categories in order,
+skips blank results, and joins the remaining text with `, `. Category entries
+remain punctuation-free for individual use. See [the prompt guide](../instructions.md#3a-join-optional-categories-without-blank-commas)
+for a complete Composition Full example and compatibility notes.

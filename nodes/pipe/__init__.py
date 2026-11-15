@@ -68,6 +68,11 @@ class DirtyBirdsPipeOut:
         "LATENT",
         "IMAGE",
         "INT",
+        "MASK",
+        "STRING",
+        "STRING",
+        "STRING",
+        "LORA_STACK",
     )
     RETURN_NAMES = (
         "db_pipe",
@@ -79,6 +84,11 @@ class DirtyBirdsPipeOut:
         "latent",
         "image",
         "seed",
+        "mask",
+        "caption",
+        "positive_text",
+        "negative_text",
+        "lora_stack",
     )
     FUNCTION = "unpack"
     CATEGORY = "DirtyBirds"
@@ -95,6 +105,11 @@ class DirtyBirdsPipeOut:
             pipe.get("samples"),
             pipe.get("images"),
             int(pipe.get("seed", 0) or 0),
+            pipe.get("mask"),
+            pipe.get("caption", ""),
+            (pipe.get("loader_settings") or {}).get("positive", ""),
+            (pipe.get("loader_settings") or {}).get("negative", ""),
+            (pipe.get("loader_settings") or {}).get("lora_stack", []),
         )
 
 
@@ -130,6 +145,11 @@ class DirtyBirdsPipeIn:
                         "forceInput": True,
                     },
                 ),
+                "mask": ("MASK",),
+                "caption": ("STRING", {"forceInput": True}),
+                "positive_text": ("STRING", {"forceInput": True}),
+                "negative_text": ("STRING", {"forceInput": True}),
+                "lora_stack": ("LORA_STACK",),
             },
         }
 
@@ -149,6 +169,11 @@ class DirtyBirdsPipeIn:
         latent=None,
         image=None,
         seed=None,
+        mask=None,
+        caption=None,
+        positive_text=None,
+        negative_text=None,
+        lora_stack=None,
     ):
         # Shallow-copy the incoming pipe so we don't mutate the upstream dict;
         # loader_settings is copied too so overrides stay local to this branch.
@@ -188,6 +213,15 @@ class DirtyBirdsPipeIn:
             pipe["images"] = image
         if seed is not None:
             pipe["seed"] = int(seed)
+        if mask is not None:
+            pipe["mask"] = mask
+        if caption is not None:
+            pipe["caption"] = caption
+            pipe["all_captions"] = caption
+        for name, value in (("positive", positive_text), ("negative", negative_text),
+                            ("lora_stack", lora_stack)):
+            if value is not None:
+                pipe["loader_settings"][name] = value
 
         return (pipe,)
 
@@ -201,6 +235,6 @@ NODE_CLASS_MAPPINGS = {
     "DirtyBirdsPipeIn": DirtyBirdsPipeIn,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "DirtyBirdsPipeOut": "📤 Pipe Out",
-    "DirtyBirdsPipeIn": "📥 Pipe In",
+    "DirtyBirdsPipeOut": "👙 Undress",
+    "DirtyBirdsPipeIn": "👗 Dress",
 }

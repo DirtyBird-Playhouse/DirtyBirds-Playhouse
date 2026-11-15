@@ -23,10 +23,10 @@ def cycle_text(text):
     return (lines or [""])[:MAX_CYCLER_LINES]
 
 
-def append_positive(base, addition):
-    """Append a non-empty item using Prompt Builder's existing comma separator."""
+def append_positive(base, addition, separator=", "):
+    """Append a non-empty item; callers choose the join between prompt parts."""
     base = str(base or "")
     addition = str(addition or "").strip()
     if not addition:
         return base
-    return (base + ", " + addition) if base else addition
+    return (base + separator + addition) if base else addition

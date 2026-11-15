@@ -77,7 +77,8 @@ def save_preview(image, max_edge=PREVIEW_MAX_EDGE):
     """Temp-save an IMAGE tensor, returning ComfyUI's ``images`` list or None.
 
     The one place a node is allowed to reach for ``PreviewImage``. The image is
-    downscaled to ``max_edge`` first — see the note there. Returns None
+    downscaled to ``max_edge`` first; ``None`` preserves full resolution for
+    explicitly opening an image. Returns None
     on any failure: a preview is a convenience and must never fail the graph.
     """
     if image is None:
@@ -85,12 +86,13 @@ def save_preview(image, max_edge=PREVIEW_MAX_EDGE):
     try:
         from nodes import PreviewImage
 
-        return PreviewImage().save_images(_downscale_for_preview(image, max_edge))["ui"]["images"]
+        output = image if max_edge is None else _downscale_for_preview(image, max_edge)
+        return PreviewImage().save_images(output)["ui"]["images"]
     except Exception:  # noqa: BLE001
         return None
 
 
-def compare_preview(before, after, caption=""):
+def compare_preview(before, after, caption="", full_size=False):
     """Save ``before``/``after`` as temp previews for the compare view.
 
     Returns the ``ui`` dict, or None when there is nothing worth showing.
@@ -106,8 +108,13 @@ def compare_preview(before, after, caption=""):
     after_images = save_preview(after)
     if not before_images or not after_images:
         return None
-    return {
+    result = {
         BEFORE_KEY: before_images,
         AFTER_KEY: after_images,
         CAPTION_KEY: [str(caption or "")],
     }
+    if full_size:
+        # Keep full-resolution files out of the inline image elements. They are
+        # opened only on demand, without retaining another tensor in memory.
+        result["db_compare_full"] = save_preview(after, max_edge=None) or []
+    return result

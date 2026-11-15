@@ -57,7 +57,7 @@ def test_pack_then_unpack_roundtrips_every_socket():
     packed = pipe.DirtyBirdsPipeIn().pack(db_pipe=_full_pipe())[0]
     out = pipe.DirtyBirdsPipeOut().unpack(packed)
     # unpack order: db_pipe, model, clip, vae, positive, negative, latent, image, seed
-    _, model, clip, vae, positive, negative, latent, image, seed = out
+    _, model, clip, vae, positive, negative, latent, image, seed = out[:9]
     assert (model, clip, vae) == ("M", "C", "V")
     assert (positive, negative) == ("pos", "neg")
     assert (latent, image) == ("lat", "img")
@@ -92,11 +92,30 @@ def test_pack_with_no_pipe_builds_defaults_with_loader_settings():
 
 
 def test_unpack_tolerates_missing_seed_and_none_pipe():
-    _, *rest, seed = pipe.DirtyBirdsPipeOut().unpack({})
+    seed = pipe.DirtyBirdsPipeOut().unpack({})[8]
     assert seed == 0
     out_none = pipe.DirtyBirdsPipeOut().unpack(None)
     assert out_none[0] is None  # passthrough of the original arg
-    assert out_none[-1] == 0
+    assert out_none[8] == 0
+
+
+def test_pipe_utilities_route_mask_caption_raw_prompts_and_loras():
+    base = _full_pipe()
+    original_settings = dict(base["loader_settings"])
+    mask = object()
+    stack = [("synthetic.safetensors", 0.5, 0.5)]
+    packed = pipe.DirtyBirdsPipeIn().pack(db_pipe=base, mask=mask,
+        caption="reference", positive_text="portrait", negative_text="blur",
+        lora_stack=stack)[0]
+    unpacked = dict(zip(pipe.DirtyBirdsPipeOut.RETURN_NAMES,
+                       pipe.DirtyBirdsPipeOut().unpack(packed)))
+    assert unpacked["mask"] is mask
+    assert unpacked["caption"] == "reference"
+    assert unpacked["positive_text"] == "portrait"
+    assert unpacked["negative_text"] == "blur"
+    assert unpacked["lora_stack"] is stack
+    assert unpacked["positive"] == "pos"  # Conditioning stays distinct from text.
+    assert base["loader_settings"] == original_settings
 
 
 # ── Easy-Use interoperability ───────────────────────────────────────────────

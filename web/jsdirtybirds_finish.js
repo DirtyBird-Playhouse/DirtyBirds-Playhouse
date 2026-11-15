@@ -22,15 +22,9 @@ ensureStylesheet();
 // re-measure loop (resizing a node resizes its DOM widget, which re-triggers the
 // measurement). Adding a row here means bumping this number.
 //
-//   section label 16 + gap 6                        = 22
-//   Upscale select 24 + gap 6                       = 30
-//   Size slider 24 + gap 6                          = 30
-//   section label 16 + gap 6                        = 22
-//   Face restore select 24 + gap 6                  = 30
-//   Fidelity slider 24                              = 24
-//   ---- tallest column (left) ------------------------ 158
-//   panel padding/gaps                              = 12
-const PANEL_H = 170;
+// Reserve space for all three control sections, wrapped helper text, and
+// the full-height preview beside them at the shared node width.
+const PANEL_H = 320;
 
 // Sharpen is one slider, matching the Sharpen blueprint it is ported from.
 
@@ -44,6 +38,13 @@ app.registerExtension({
     // The node returns db_compare_* instead of the usual `images`, so ComfyUI
     // draws no preview of its own and the compare view is the only one.
     installCompareExecuted(nodeType);
+
+    const previousConfigure = nodeType.prototype.onConfigure;
+    nodeType.prototype.onConfigure = function () {
+      const result = previousConfigure?.apply(this, arguments);
+      this._dbFinishSyncControls?.();
+      return result;
+    };
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
@@ -96,8 +97,9 @@ app.registerExtension({
         return { row: wrap, select };
       }
 
+      const sliderPaints = [];
       function slider(label, widget, min, max, step, format) {
-        return makeSlider(
+        const control = makeSlider(
           label,
           min,
           max,
@@ -107,12 +109,14 @@ app.registerExtension({
             if (widget) widget.value = value;
           },
           format,
-        ).row;
+        );
+        sliderPaints.push(control.paint);
+        return control.row;
       }
 
       const twoDp = (v) => Number(v).toFixed(2);
 
-      // ── Left column: what to enlarge and whose faces to fix ────────────────
+      // ── Left column: all finishing controls ──────────────────────────────
       const left = document.createElement("div");
       left.className = "db-finish-column";
 
@@ -136,6 +140,11 @@ app.registerExtension({
       scaleField.style.gridTemplateColumns = "minmax(0, 1fr)";
       scaleField.append(scaleRow);
 
+      const upscaleHint = document.createElement("div");
+      upscaleHint.className = "db-finish-hint db-finish-upscale-hint";
+      upscaleHint.textContent =
+        "Output size: model = native scale · 1× = original · 2× = double";
+
       // Nothing to scale when no upscaler is chosen. Dim rather than hide, so
       // the control below it doesn't jump under the cursor.
       function paintScale(choice) {
@@ -146,7 +155,7 @@ app.registerExtension({
       }
 
       const fidelityRow = slider(
-        "Fidelity",
+        "CodeFormer Fidelity",
         widgets.codeformer_fidelity,
         0,
         1,
@@ -159,7 +168,7 @@ app.registerExtension({
       fidelityField.append(fidelityRow);
 
       const restoreStrengthRow = slider(
-        "Restore",
+        "Strength",
         widgets.face_restore_strength,
         0,
         1,
@@ -192,32 +201,28 @@ app.registerExtension({
         makeSectionLabel("Upscale"),
         upscale.row,
         scaleField,
+        upscaleHint,
         makeSectionLabel("Face Restore"),
         restore.row,
+        restoreStrengthField,
         fidelityField,
       );
 
       const divider = document.createElement("div");
       divider.className = "db-finish-divider";
 
-      // ── Right column: sharpen ─────────────────────────────────────────────
+      // ── Right column: full-image before/after preview ─────────────────────
       const right = document.createElement("div");
       right.className = "db-finish-column";
-      right.append(
+      left.append(
         makeSectionLabel("Sharpen"),
         slider("Amount", widgets.sharpen, 0, 3, 0.05, twoDp),
       );
 
       const hint = document.createElement("div");
       hint.className = "db-finish-hint";
-      // No invented "useful range" here. 0.15 is the Sharpen blueprint's own
-      // default and 3 its own maximum; anything else would be my guess.
-      hint.textContent = "0 = off · blueprint default 0.15";
-      right.append(hint);
-      right.append(
-        makeSectionLabel("Face Detail"),
-        restoreStrengthField,
-      );
+      hint.textContent = "0 = off · default 0.15";
+      left.append(hint);
 
       const grid = document.createElement("div");
       grid.className = "db-finish-grid";
@@ -230,12 +235,12 @@ app.registerExtension({
         getMinHeight: () => reserveHeight(PANEL_H),
       });
 
-      // Click-to-flip Before/After, shared with 🖌️ Inpainting.
-      const previewEls = installComparePreview(node, "db_finish");
+      // Shared Before/After slider comparison.
+      installComparePreview(node, "db_finish", right, PANEL_H - 24);
 
       // Width is read FROM the node; nothing here measures content and resizes
       // the node back, which is what makes this safe to call on every resize.
-      const sized = [panel, ...previewEls];
+      const sized = [panel];
       function syncWidth() {
         const width = `${nodeInnerW(node)}px`;
         sized.forEach((element) => {
@@ -251,7 +256,8 @@ app.registerExtension({
 
       // onNodeCreated runs before ComfyUI restores a saved workflow's widget
       // values, so the selects above can be built from stale ones. Re-sync once.
-      requestAnimationFrame(() => {
+      node._dbFinishSyncControls = () => {
+        sliderPaints.forEach((paint) => paint());
         if (widgets.upscale_model) {
           upscale.select.value = String(widgets.upscale_model.value ?? "");
           paintScale(widgets.upscale_model.value);
@@ -261,7 +267,8 @@ app.registerExtension({
           paintFidelity(widgets.face_restore.value);
         }
         syncWidth();
-      });
+      };
+      requestAnimationFrame(() => node._dbFinishSyncControls());
     };
   },
 });

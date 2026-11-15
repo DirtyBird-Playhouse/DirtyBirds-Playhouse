@@ -42,6 +42,13 @@ def test_pointer_file_with_absolute_path_is_followed(tmp_path, monkeypatch):
     assert paths.user_files_dir() == os.path.abspath(str(target))
 
 
+def test_pointer_file_can_target_the_user_files_subdirectory(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "pack_root", lambda: str(tmp_path))
+    target = tmp_path / "DirtyBirds-Playhouse_User" / "user_files"
+    (tmp_path / "user-files").write_text(str(target), encoding="utf-8")
+    assert paths.user_files_dir() == os.path.abspath(str(target))
+
+
 def test_pointer_file_with_relative_path_resolves_against_root(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "pack_root", lambda: str(tmp_path))
     (tmp_path / "user-files").write_text("data/mine", encoding="utf-8")

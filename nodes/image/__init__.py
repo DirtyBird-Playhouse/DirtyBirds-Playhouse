@@ -13,6 +13,7 @@ import urllib.request  # noqa: F401 - compatibility facade for request monkeypat
 from PIL import Image
 
 import folder_paths
+from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 
 from .processing import (
     open_source as _open_source,
@@ -22,6 +23,10 @@ from .processing import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CAPTION_SYSTEM_PROMPT = (
+    "You are a helpful image captioner."
+)
 
 def _run_sam3(image_tensor, prompt, confidence):
     """Segment via our native SAM3 module (sam3.py in this folder).
@@ -61,6 +66,10 @@ class DirtyBirdsLoadImage:
                 "image": (files, {"image_upload": True, "default": ""}),
             },
             "optional": {
+                # A Reference Room can sit anywhere in a pipe chain.  It starts
+                # from this optional context, then overlays its image fields only
+                # when the user has actually selected an image.
+                "db_pipe": (PIPE_INPUT,),
                 "image_url": (
                     "STRING",
                     {
@@ -106,13 +115,18 @@ class DirtyBirdsLoadImage:
                     {"default": "", "password": True},
                 ),
                 "caption_provider": (
-                    ["joycaption_local", "openai_host", "nvidia"],
+                    [
+                        "joycaption_local",
+                        "lm_studio",
+                        "dirtybirds_local_lm",
+                        "nvidia",  # legacy saved-workflow compatibility
+                    ],
                     {"default": "joycaption_local"},
                 ),
                 "caption_endpoint": (
                     "STRING",
                     {
-                        "default": "http://127.0.0.1:8000/v1",
+                        "default": "http://127.0.0.1:1234/v1",
                         "placeholder": "OpenAI-compatible vision server base URL",
                     },
                 ),
@@ -142,18 +156,25 @@ class DirtyBirdsLoadImage:
                 "caption_temperature": (
                     "FLOAT", {"default": 0.6, "min": 0.0, "max": 2.0, "step": 0.05}
                 ),
-                "caption_system_prompt": ("STRING", {"default": "", "multiline": True}),
+                "caption_system_prompt": (
+                    "STRING",
+                    {
+                        "default": DEFAULT_CAPTION_SYSTEM_PROMPT,
+                        "multiline": True,
+                    },
+                ),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "STRING")
-    RETURN_NAMES = ("image", "mask", "caption", "all_captions")
+    RETURN_TYPES = (PIPE_TYPE,)
+    RETURN_NAMES = ("db_pipe",)
     FUNCTION = "load"
     CATEGORY = "DirtyBirds"
 
     def load(
         self,
         image=None,
+        db_pipe=None,
         image_url="",
         resize=False,
         resize_mode="long_side",
@@ -166,7 +187,7 @@ class DirtyBirdsLoadImage:
         caption_directory="",
         caption_api_key="",
         caption_provider="joycaption_local",
-        caption_endpoint="http://127.0.0.1:8000/v1",
+        caption_endpoint="http://127.0.0.1:1234/v1",
         caption_model="fancyfeast/llama-joycaption-beta-one-hf-llava",
         caption_quantization="4bit",
         caption_unload_after=True,
@@ -176,7 +197,7 @@ class DirtyBirdsLoadImage:
         caption_prompt_type="descriptive",
         caption_options="{}",
         caption_temperature=0.6,
-        caption_system_prompt="",
+        caption_system_prompt=DEFAULT_CAPTION_SYSTEM_PROMPT,
     ):
         if (
             str(caption_mode or "off") == "batch_folder"
@@ -189,6 +210,13 @@ class DirtyBirdsLoadImage:
             if not batch_files:
                 raise ValueError("caption directory contains no supported images")
             image_url = batch_files[0]
+        # Reference Room is optional.  With no selected source and captioning
+        # off, preserve the incoming context exactly; do not manufacture a
+        # partial pipe that can replace model/conditioning data downstream.
+        has_source = bool(str(image_url or "").strip() or image)
+        if not has_source:
+            return (dict(db_pipe or {}),)
+
         img = _open_source(image, image_url)
         original_longest = max(img.size)
         if resize:
@@ -218,11 +246,11 @@ class DirtyBirdsLoadImage:
             from .captioning import build_caption_prompt
 
             provider = str(caption_provider or "joycaption_local")
-            endpoint = (
-                NVIDIA_ENDPOINT
-                if provider == "nvidia"
-                else str(caption_endpoint or "http://127.0.0.1:8000/v1").strip()
-            )
+            endpoint = {
+                "lm_studio": "http://127.0.0.1:1234/v1",
+                "dirtybirds_local_lm": "http://127.0.0.1:8765/v1",
+                "nvidia": NVIDIA_ENDPOINT,
+            }.get(provider, "http://127.0.0.1:1234/v1")
             require_api_key = provider == "nvidia"
             prompt = build_caption_prompt(caption_prompt_type, caption_options, caption_prompt)
             temperature = None if float(caption_temperature) < 0 else float(caption_temperature)
@@ -253,7 +281,6 @@ class DirtyBirdsLoadImage:
                         temperature=temperature,
                         system_prompt=caption_system_prompt,
                     )
-                caption = results[-1][1]
                 all_captions = "\n".join(
                     f"{filename} -> {text}" for filename, text in results
                 )
@@ -287,7 +314,14 @@ class DirtyBirdsLoadImage:
                         system_prompt=caption_system_prompt,
                     )
                 all_captions = caption
-        return (out_image, out_mask, caption, all_captions)
+        pipe = dict(db_pipe or {})
+        pipe.update(
+            images=out_image,
+            mask=out_mask,
+            caption=all_captions,
+            all_captions=all_captions,
+        )
+        return (pipe,)
 
     @classmethod
     def IS_CHANGED(
@@ -305,7 +339,7 @@ class DirtyBirdsLoadImage:
         caption_directory="",
         caption_api_key="",
         caption_provider="joycaption_local",
-        caption_endpoint="http://127.0.0.1:8000/v1",
+        caption_endpoint="http://127.0.0.1:1234/v1",
         caption_model="fancyfeast/llama-joycaption-beta-one-hf-llava",
         caption_quantization="4bit",
         caption_unload_after=True,
@@ -315,7 +349,7 @@ class DirtyBirdsLoadImage:
         caption_prompt_type="descriptive",
         caption_options="{}",
         caption_temperature=0.6,
-        caption_system_prompt="",
+        caption_system_prompt=DEFAULT_CAPTION_SYSTEM_PROMPT,
     ):
         seg_key = (
             f"|{bool(resize)}|{resize_mode}|{int(resize_max)}|"
@@ -371,7 +405,7 @@ class DirtyBirdsLoadImage:
                 m.update(f.read())
             return m.hexdigest() + seg_key
         except Exception:
-            return (src or image) + seg_key
+            return str(src or image or "") + seg_key
 
     @classmethod
     def VALIDATE_INPUTS(
@@ -389,7 +423,7 @@ class DirtyBirdsLoadImage:
         caption_directory="",
         caption_api_key="",
         caption_provider="joycaption_local",
-        caption_endpoint="http://127.0.0.1:8000/v1",
+        caption_endpoint="http://127.0.0.1:1234/v1",
         caption_model="fancyfeast/llama-joycaption-beta-one-hf-llava",
         caption_quantization="4bit",
         caption_unload_after=True,
@@ -399,7 +433,7 @@ class DirtyBirdsLoadImage:
         caption_prompt_type="descriptive",
         caption_options="{}",
         caption_temperature=0.6,
-        caption_system_prompt="",
+        caption_system_prompt=DEFAULT_CAPTION_SYSTEM_PROMPT,
     ):
         # When `image_url` supplies the source the picker is irrelevant, so an
         # empty/absent `image` is fine. ComfyUI omits `image` from the call when
@@ -408,16 +442,19 @@ class DirtyBirdsLoadImage:
             os.path.expanduser(str(caption_directory or "").strip())
         ):
             return "Batch captioning requires a valid caption directory."
-        if str(caption_mode or "off") == "batch_folder":
+        mode = str(caption_mode or "off")
+        if mode == "batch_folder":
             return True
         if (image_url or "").strip():
             return True
         if not image:
-            return "No image selected: pick a file or set image_url."
+            if mode == "off":
+                return True
+            return "Captioning requires an image: pick a file or set image_url."
         if not folder_paths.exists_annotated_filepath(image):
             return f"Invalid image file: {image}"
         return True
 
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsLoadImage": DirtyBirdsLoadImage}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsLoadImage": "📸 Image Loader"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsLoadImage": "📸 Reference Room"}

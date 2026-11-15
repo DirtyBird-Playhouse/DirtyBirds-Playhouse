@@ -8,6 +8,8 @@ path without importing the whole node package.
 
 import importlib.util
 import os
+import sys
+import types
 
 _ENGINE_PATH = os.path.join(
     os.path.dirname(os.path.dirname(__file__)),
@@ -238,3 +240,24 @@ def test_keys_containing_underscores_still_resolve():
     """
     wd = {"hair/wavy_long": ["beach waves"]}
     assert engine.process("__hair/wavy_long__", 0, wd) == "beach waves"
+
+
+def test_loras_are_available_as_a_dynamic_wildcard(monkeypatch):
+    fake_folder_paths = types.SimpleNamespace(
+        get_filename_list=lambda kind: [
+            "character/hero.safetensors",
+            "style/cinematic.safetensors",
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
+
+    assert engine.load_lora_wildcard_dict() == {
+        "loras": [
+            "<lora:character/hero.safetensors:1.0>",
+            "<lora:style/cinematic.safetensors:1.0>",
+        ]
+    }
+    assert engine.process("__loras__", 0, engine.load_prompt_wildcard_dict()) in {
+        "<lora:character/hero.safetensors:1.0>",
+        "<lora:style/cinematic.safetensors:1.0>",
+    }

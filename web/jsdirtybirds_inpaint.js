@@ -101,11 +101,6 @@ api.addEventListener(MASK_EVENT, ({ detail }) => {
   );
 });
 
-function findSlot(slots, name) {
-  return (slots || []).findIndex(
-    (slot) => String(slot?.name || "").toLowerCase() === name,
-  );
-}
 
 app.registerExtension({
   name: "DirtyBirds.Inpaint",
@@ -150,43 +145,9 @@ app.registerExtension({
       const panel = document.createElement("div");
       panel.className = "db-inpaint-panel";
 
-      const sourceButton = makeButton();
-      sourceButton.className = "db-lib-btn db-lora-add-open-btn";
-      sourceButton.textContent = "Receive from Image Loader";
       const status = document.createElement("div");
       status.className = "db-url-tools-status db-inpaint-status";
-
-      function setStatus(text, tone = "") {
-        status.textContent = text;
-        status.dataset.tone = tone;
-        node.setDirtyCanvas?.(true, true);
-      }
-
-      function connectImageLoader() {
-        const loaders = (app.graph?._nodes || []).filter(
-          (candidate) =>
-            candidate !== node &&
-            (candidate.comfyClass === "DirtyBirdsLoadImage" ||
-              candidate.type === "DirtyBirdsLoadImage"),
-        );
-        if (!loaders.length) {
-          setStatus("Add an Image Loader first.", "err");
-          return false;
-        }
-        const source = loaders[loaders.length - 1];
-        const imageOut = findSlot(source.outputs, "image");
-        const imageIn = findSlot(node.inputs, "image");
-        if ([imageOut, imageIn].some((index) => index < 0)) {
-          setStatus("Image Loader socket contract is unavailable.", "err");
-          return false;
-        }
-        if (node.inputs[imageIn].link == null)
-          source.connect(imageOut, node, imageIn);
-        setStatus("Image Loader connected.", "ok");
-        return true;
-      }
-
-      sourceButton.addEventListener("click", connectImageLoader);
+      status.textContent = "Image and mask come through db_pipe. Use Pipe In to replace either.";
 
       // NOT named makeSelect: that would shadow the shared factory imported at
       // the top of this file, and the call below would recurse into this
@@ -322,21 +283,7 @@ app.registerExtension({
       const grid = document.createElement("div");
       grid.className = "db-inpaint-grid";
       grid.append(left, divider, right);
-      panel.append(sourceButton, status, grid);
-
-      const onImageSourceChanged = () => connectImageLoader();
-      window.addEventListener(
-        "dirtybirds:image-source-changed",
-        onImageSourceChanged,
-      );
-      const previousRemoved = node.onRemoved;
-      node.onRemoved = function () {
-        window.removeEventListener(
-          "dirtybirds:image-source-changed",
-          onImageSourceChanged,
-        );
-        return previousRemoved?.apply(this, arguments);
-      };
+      panel.append(status, grid);
 
       node.addDOMWidget("db_inpaint_panel", "customhtml", panel, {
         serialize: false,
@@ -360,7 +307,6 @@ app.registerExtension({
         syncWidth();
       };
       syncWidth();
-      requestAnimationFrame(() => requestAnimationFrame(connectImageLoader));
     };
   },
 });

@@ -4,7 +4,7 @@
  * A plain text-in → text-out LLM prompt writer: it enhances whatever STRING is
  * wired into text_in and emits the result on the text output. LM Studio owns
  * the model; this node shows status and lets the user pick a system prompt
- * file from user-files/LM Studio.
+ * file from user-files/Prompt Enhance.
  */
 
 import { app } from "../../../scripts/app.js";
@@ -20,7 +20,9 @@ import {
   makeButton,
   makeTextarea,
   makeInput,
+  makeSelect,
   reserveHeight,
+  DOM_WIDGET_CHROME,
 } from "./db_shared.js";
 
 ensureStylesheet();
@@ -36,19 +38,12 @@ ensureStylesheet();
 //   "LM Response" collapsible label 16 + gap 6         = 22
 //   Enhance Prompt button 26 + gap 6                   = 32
 //   panel padding                                      = 12
-// Re-measured live after the backend-selector row was removed (LM Studio is now
-// the only backend). It was 210 before that, which is where the missing 66px at
-// the foot of this node came from: the button and half the instruction box were
-// drawn past the panel.
-const ENHANCE_PANEL_H = 238;
+// Includes the shared gateway selector row.
+const ENHANCE_PANEL_H = 334;
 const ENHANCE_RESPONSE_H = 90;
-
-// LM Studio is the only backend. Mirrors DEFAULT_ENDPOINT / BACKEND_LABEL in
-// nodes/prompt_enhance/__init__.py.
-const LM_STUDIO = {
-  label: "LM Studio",
-  tag: "LM",
-  endpoint: "http://localhost:1234/v1",
+const GATEWAYS = {
+  "LM Studio": "http://localhost:1234/v1",
+  "DirtyBirds Local LM": "http://127.0.0.1:8765/v1",
 };
 
 function showPromptFlyout(title, prompts, current, onPick) {
@@ -82,7 +77,7 @@ function showPromptFlyout(title, prompts, current, onPick) {
   if (!prompts || !prompts.length) {
     const empty = document.createElement("div");
     empty.style.cssText = "padding:14px;color:#888;font-size:12px;";
-    empty.textContent = "No prompt files found in user-files/LM Studio";
+    empty.textContent = "No prompt files found in user-files/Prompt Enhance";
     list.appendChild(empty);
   }
 
@@ -164,6 +159,7 @@ app.registerExtension({
         "db_enhance_label",
         "db_enhance_model",
         "db_enhance_panel",
+        "max_tokens",
       ]);
       if (Array.isArray(node.widgets)) {
         for (let i = node.widgets.length - 1; i >= 0; i--) {
@@ -179,8 +175,15 @@ app.registerExtension({
       const enabledWidget = hideWidget("enabled");
       const instructionWidget = hideWidget("instruction");
       const temperatureWidget = hideWidget("temperature");
-      const maxTokensWidget = hideWidget("max_tokens");
       const promptFileWidget = hideWidget("prompt_file");
+      const gatewayWidget = hideWidget("gateway");
+      let modelWidget = hideWidget("model");
+      // Workflows saved before model selection existed need a serializable
+      // widget so their queued runs also receive the chosen model.
+      if (!modelWidget && node.addWidget) {
+        modelWidget = node.addWidget("text", "model", "", () => {});
+        hideWidgetShared(node, "model");
+      }
 
       let promptOptions = [];
 
@@ -226,9 +229,81 @@ app.registerExtension({
       lmStatus.className = "db-lm-status db-enhance-status";
       lmStatus.textContent = "LM Studio: checking";
 
-      node.properties = node.properties || {};
+      const gatewaySelect = makeSelect();
+      gatewaySelect.setAttribute("aria-label", "Gateway");
+      for (const label of Object.keys(GATEWAYS)) {
+        const option = document.createElement("option");
+        option.value = label;
+        option.textContent = label;
+        gatewaySelect.append(option);
+      }
+      function selectedGateway() {
+        return gatewayWidget?.value || "LM Studio";
+      }
+      gatewaySelect.addEventListener("change", () => {
+        if (gatewayWidget) gatewayWidget.value = gatewaySelect.value;
+        if (modelWidget) modelWidget.value = "";
+        loadModelOptions();
+        paintPower();
+        node.setDirtyCanvas(true, true);
+      });
 
-      promptTag.textContent = LM_STUDIO.tag;
+      const modelSelect = makeSelect();
+      modelSelect.setAttribute("aria-label", "Model");
+      modelSelect.title = "Model used for Prompt Enhance";
+      modelSelect.addEventListener("change", () => {
+        if (modelWidget) modelWidget.value = modelSelect.value;
+        node.setDirtyCanvas(true, true);
+      });
+      const refreshModelsBtn = makeButton();
+      refreshModelsBtn.textContent = "Refresh models";
+      refreshModelsBtn.addEventListener("click", () => loadModelOptions());
+
+      function addModelOption(value, label, selected = false) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        option.selected = selected;
+        modelSelect.append(option);
+      }
+
+      let modelLoadVersion = 0;
+      let modelLoadState = "idle";
+      let modelLoadError = "";
+      let modelGateway = "";
+      async function loadModelOptions() {
+        const version = ++modelLoadVersion;
+        const gateway = selectedGateway();
+        modelGateway = gateway;
+        modelLoadState = "loading";
+        modelLoadError = "";
+        const wanted = String(modelWidget?.value || "");
+        modelSelect.replaceChildren();
+        addModelOption("", "Loading models…", true);
+        modelSelect.disabled = true;
+        paintPower();
+        const endpoint = GATEWAYS[gateway];
+        const data = await fetchJSON(
+          `/dirtybirds/lm-models?endpoint=${encodeURIComponent(endpoint)}`,
+        );
+        if (version !== modelLoadVersion) return;
+        if (gateway !== selectedGateway()) return loadModelOptions();
+        const models = Array.isArray(data?.models) ? data.models : [];
+        modelSelect.replaceChildren();
+        if (!models.length) {
+          modelLoadState = "error";
+          modelLoadError = data?.error || (data ? "No models available" : "Could not retrieve the model list");
+          addModelOption("", "No models loaded — click Refresh models", true);
+          paintPower();
+          return;
+        }
+        modelLoadState = "ready";
+        for (const id of models) addModelOption(id, id, id === wanted);
+        const chosen = models.includes(wanted) ? wanted : models[0];
+        modelSelect.value = chosen;
+        if (modelWidget) modelWidget.value = chosen;
+        paintPower();
+      }
 
       const tempRow = makeSliderRow(
         "TEMP",
@@ -238,8 +313,6 @@ app.registerExtension({
         0.05,
         (v) => Number(v).toFixed(2),
       );
-      const tokenRow = makeStepperRow("TOKENS", maxTokensWidget, 16, 8192, 16);
-
       const requestLabel = makeSectionLabel("Enhancement Instructions");
       const instructionArea = makeTextarea();
       instructionArea.className = "db-script-textarea db-enhance-textarea";
@@ -260,10 +333,7 @@ app.registerExtension({
         expanded: false,
         onChange: (expanded) => {
           responseBox.style.display = expanded ? "block" : "none";
-          requestAnimationFrame(() => {
-            node.setSize(node.computeSize());
-            node.setDirtyCanvas(true, true);
-          });
+          requestAnimationFrame(syncPanelH);
         },
       });
 
@@ -287,12 +357,18 @@ app.registerExtension({
         power.setAttribute("aria-pressed", on ? "true" : "false");
         powerText.textContent = on ? "On" : "Off";
         lmStatus.textContent = on
-          ? node._dbEnhanceLmStatus || `${LM_STUDIO.label}: not checked`
+          ? (modelLoadState === "error" ? `${selectedGateway()}: model list unavailable — Refresh models`
+            : `${selectedGateway()}: ${GATEWAYS[selectedGateway()]}`)
           : "Prompt Enhance: off";
+        lmStatus.title = modelLoadError || GATEWAYS[selectedGateway()];
         lmStatus.dataset.tone = on ? node._dbEnhanceLmTone || "" : "off";
         promptRow.classList.toggle("db-disabled", !on);
         tempRow.classList.toggle("db-disabled", !on);
-        tokenRow.classList.toggle("db-disabled", !on);
+        gatewaySelect.value = selectedGateway();
+        gatewaySelect.title = GATEWAYS[selectedGateway()];
+        gatewaySelect.disabled = !on || !!node._dbEnhanceGenerating;
+        modelSelect.disabled = !on || !!node._dbEnhanceGenerating || modelLoadState !== "ready";
+        refreshModelsBtn.disabled = !on || !!node._dbEnhanceGenerating || modelLoadState === "loading";
         instructionArea.disabled = !on;
         generateBtn.disabled = !on || !!node._dbEnhanceGenerating;
         syncPanelH();
@@ -308,7 +384,8 @@ app.registerExtension({
       // Read whatever STRING is wired into the text_in socket, so the manual
       // "Enhance Prompt" preview uses the same input the graph run would.
       function wiredTextIn() {
-        const slot = node.inputs?.find((s) => s.name === "text_in");
+        const slot = node.inputs?.find((s) => s.name === "text_in" && s.link != null)
+          ?? node.inputs?.find((s) => s.name === "db_pipe" && s.link != null);
         if (!slot || slot.link == null) return "";
         const link = app.graph?.links?.[slot.link];
         const src = link && app.graph?.getNodeById?.(link.origin_id);
@@ -317,6 +394,7 @@ app.registerExtension({
         // Prefer a DirtyBirds prompt textarea, else a widget matching the output.
         return String(
           src._dbPositiveTextarea?.value ??
+            (slot.name === "db_pipe" ? src.widgets?.find((w) => w.name === "positive")?.value : undefined) ??
             src.widgets?.find((w) => w.name === out?.name)?.value ??
             "",
         ).trim();
@@ -336,10 +414,11 @@ app.registerExtension({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               enabled: true,
+              gateway: selectedGateway(),
+              model: modelWidget?.value || "",
               instruction:
                 instructionWidget?.value || instructionArea.value || "",
               temperature: Number(temperatureWidget?.value ?? 0.7),
-              max_tokens: Number(maxTokensWidget?.value ?? 1024),
               prompt_file: promptFileWidget?.value || "",
               text_in: sourceText,
             }),
@@ -393,8 +472,8 @@ app.registerExtension({
       };
 
       function promptLabel(file) {
-        if (!file) return "Select prompt";
-        const found = promptOptions.find((p) => p.file === file);
+        const found = promptOptions.find((p) => p.file === file || p.name === file);
+        if (!file) return found?.name || "Default";
         return (
           found?.name ||
           file
@@ -408,27 +487,46 @@ app.registerExtension({
       function refreshPromptRow() {
         const file = promptFileWidget?.value || "";
         promptName.textContent = promptLabel(file);
-        promptRow.title = file || "user-files/LM Studio";
+        promptRow.title = file || "user-files/Prompt Enhance";
+      }
+
+      function syncPromptSelection() {
+        const file = promptFileWidget?.value || "";
+        const selected = promptOptions.find(
+          (prompt) => prompt.file === file || prompt.name === file,
+        );
+        // New nodes begin with the legacy one-line instruction. Replace only
+        // that untouched default so saved custom instructions are preserved.
+        if (
+          selected &&
+          instructionWidget &&
+          (!String(instructionWidget.value || "").trim() ||
+            String(instructionWidget.value).trim() ===
+              "Turn this idea into a full image-generation positive prompt.")
+        ) {
+          instructionWidget.value = selected.system || "";
+        }
+        instructionArea.value = instructionWidget?.value || "";
+        refreshPromptRow();
       }
 
       async function loadPromptOptions() {
         const data = await fetchJSON("/dirtybirds/prompt-enhance-prompts");
         promptOptions = data?.prompts || [];
-        if (!promptFileWidget?.value && promptOptions[0]) {
-          promptFileWidget.value = promptOptions[0].file;
-        }
-        refreshPromptRow();
+        syncPromptSelection();
       }
 
       promptRow.addEventListener("click", async () => {
         if (!isEnabled()) return;
         if (!promptOptions.length) await loadPromptOptions();
         showPromptFlyout(
-          "LM Studio Prompts",
+          "Prompt Enhance Prompts",
           promptOptions,
           promptFileWidget?.value || "",
           (prompt) => {
             if (promptFileWidget) promptFileWidget.value = prompt.file;
+            if (instructionWidget) instructionWidget.value = prompt.system || "";
+            instructionArea.value = instructionWidget?.value || "";
             refreshPromptRow();
             node.setDirtyCanvas(true, true);
           },
@@ -436,10 +534,13 @@ app.registerExtension({
       });
 
       leftCol.append(promptRow, lmStatus);
-      rightCol.append(tempRow, tokenRow);
+      rightCol.append(tempRow);
       split.append(leftCol, divider, rightCol);
       panel.append(
         titleRow,
+        gatewaySelect,
+        modelSelect,
+        refreshModelsBtn,
         split,
         requestLabel,
         instructionArea,
@@ -491,31 +592,19 @@ app.registerExtension({
         return row;
       }
 
-      function makeStepperRow(label, widget, min, max, step) {
-        const row = document.createElement("div");
-        row.className = "db-slider-row db-enhance-control-row";
-        const lbl = document.createElement("span");
-        lbl.className = "db-slider-label";
-        lbl.textContent = label;
-        const input = makeInput();
-        input.type = "number";
-        input.className = "db-text-input db-enhance-token-input";
-        input.min = String(min);
-        input.max = String(max);
-        input.step = String(step);
-        input.value = String(widget?.value ?? 1024);
-        input.addEventListener("input", () => {
-          let v = Number(input.value || min);
-          v = Math.max(min, Math.min(max, Math.round(v / step) * step));
-          if (widget) widget.value = v;
-          node.setDirtyCanvas(true, true);
-        });
-        row.append(lbl, input);
-        return row;
-      }
-
       function applyWidths() {
         panel.style.width = nodeInnerW(node) + "px";
+        // `computedHeight` is allocated by ComfyUI for this DOM widget. Use
+        // that value, rather than measuring content or changing node size, so
+        // the expanded response consumes the height the user dragged out.
+        const minimum =
+          ENHANCE_PANEL_H +
+          (responseSection.isExpanded() ? ENHANCE_RESPONSE_H : 0);
+        const slot = Math.max(
+          minimum,
+          (Number(panelWidget?.computedHeight) || 0) - DOM_WIDGET_CHROME,
+        );
+        panel.style.height = slot + "px";
       }
 
       function syncPanelH() {
@@ -530,9 +619,14 @@ app.registerExtension({
       };
       node.resizable = true;
       node.min_height = 280;
-      node._dbEnhanceRestorePreferences = paintPower;
+      node._dbEnhanceRestorePreferences = () => {
+        syncPromptSelection();
+        paintPower();
+        if (modelGateway !== selectedGateway()) loadModelOptions();
+      };
 
       loadPromptOptions();
+      loadModelOptions();
       paintPower();
       node._dbEnhancePaintResponse();
       requestAnimationFrame(syncPanelH);

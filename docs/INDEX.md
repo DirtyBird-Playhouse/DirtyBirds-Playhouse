@@ -2,6 +2,13 @@
 
 Navigation with rough token estimates. Load the minimum that answers the task.
 
+## User help
+
+- [Finish controls and Cycler comparisons](finish-and-cycler.md)
+- [Node pack description](../README.md)
+- [Prompt Builder guide](../instructions.md), including optional-category joins without blank commas
+- [Wildcard syntax reference](learnings/wildcard-engine.md)
+
 ---
 
 ## Session Start (Essential - ~900 tokens)

@@ -32,3 +32,35 @@ All DirtyBirds nodes must use the centralized UI system in `web/db_shared.js` an
 - Cause: The face-detail blend assumed `FaceRestoreManager.restore()` returned a tensor on the input image's device, but the manager returns its result on ComfyUI's model device.
 - Correction: Move the original blend source to the restored tensor's device and dtype before calling `torch.lerp`, and cover placement normalization with a regression test.
 - Prevention rule: Before combining tensors returned by model-backed helpers with caller-owned tensors, explicitly normalize device and dtype and test that boundary.
+
+### E-003 — Misstated the Finish upscale Size control
+
+- Date: 2026-09-03
+- Error: Codex said a Size value of `0.5` was applied after a model's native 4x factor and would produce a final 2x image, but the Finish node produced half the input dimensions.
+- Cause: Codex inferred generic post-upscale multiplier semantics without checking the node's implementation and tooltip.
+- Correction: `upscale_scale` is the final size relative to the original input; `0.5` produces 0.5x dimensions, `2` produces 2x dimensions, and `0` uses the model's native scale.
+- Prevention rule: Inspect the named control's implementation before explaining its numerical semantics; do not substitute behavior from a generic workflow.
+
+### E-004 — Sampler preview fix covered only the legacy frontend state
+
+- Date: 2026-09-03
+- Error: Codex reported the Sampler preview overlap and new-batch clearing as fixed, but the user observed no change and the overlay remained.
+- Cause: The fix cleared only legacy `node.imgs` state and directly spliced the widget array; current ComfyUI can also use `node.images`, preview stores, and Nodes 2.0 widget registration.
+- Correction: Clear every supported preview state, unregister the native widget through `removeWidget`, and keep the core executed handler from claiming the custom `db_images` payload.
+- Prevention rule: For frontend compatibility fixes, inspect and cover both legacy LiteGraph and current Nodes 2.0 state/registration paths before reporting completion.
+
+### E-005 — Preview cleanup mutated reactive state on every canvas draw
+
+- Date: 2026-09-03
+- Error: The revised Sampler preview cleanup could freeze the canvas.
+- Cause: `onDrawBackground` repeatedly assigned preview properties and touched preview stores on the canvas hot path; Nodes 2.0 can react to those mutations by scheduling more rendering and layout work.
+- Correction: Remove the draw hook and perform preview cleanup once at execution start and once when the completed custom result arrives.
+- Prevention rule: Canvas draw callbacks must be render-only; never mutate widgets, layout, or reactive application stores from a per-frame drawing path.
+
+### E-006 — Iterative preview patches broke the canvas
+
+- Date: 2026-09-03
+- Error: After successive attempts to suppress and clear the Sampler preview, the user reported that the entire canvas was broken.
+- Cause: Codex continued expanding an unverified frontend compatibility fix after the first attempt failed, including modifications to core preview state and widget registration.
+- Correction: Revert all Sampler frontend and Sampler test changes from the session to the previously working repository baseline; leave the original preview-overlap issue unresolved.
+- Prevention rule: When a frontend lifecycle patch produces worsening live behavior, restore the last known working baseline before attempting another design, and do not claim success from source-contract tests alone.

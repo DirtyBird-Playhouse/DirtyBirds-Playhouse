@@ -467,8 +467,7 @@ function setupGenerationNode(node) {
     (node.widgets || []).map((widget) => [widget.name, widget]),
   );
   const backingNames = [
-    // positive/negative become forceInput sockets, but ComfyUI retains their
-    // backing widgets. They must cancel their widget-row spacing too.
+    // Hide legacy prompt backing widgets when restoring older nodes.
     "positive",
     "negative",
     "workflow",
@@ -1132,6 +1131,11 @@ function setupGenerationNode(node) {
   async function addLora(name) {
     if (!name || loras.some((item) => item.name === name)) return;
     loras.push({ name, strength: 1, clip_strength: 1, active: true });
+    // The hidden widget is the value ComfyUI serializes when Queue is pressed.
+    // Do not make selecting a LoRA depend on the optional metadata request:
+    // otherwise a quick Queue can send the previous list while this async
+    // function is still awaiting title/trigger-word metadata.
+    saveLoras();
     try {
       const meta = await fetchJSON(
         `/dirtybirds/lora-meta?name=${encodeURIComponent(name)}`,
@@ -1398,6 +1402,9 @@ function setupGenerationNode(node) {
         else loras.push(item);
       }
     }
+    // Persist the selection before the optional metadata fan-out below.  The
+    // LoRA Manager event is asynchronous, but a user may queue immediately.
+    saveLoras();
     // Extract trigger words for each incoming LoRA, same as the picker's addLora.
     // LoRAs sent from LoRA Manager come through here, so without this their
     // trigger words never get pulled from the LoRA's metadata/sidecar.
@@ -1710,10 +1717,33 @@ app.registerExtension({
   },
 });
 
+function findNodeForGraph(nodeId, graphId) {
+  const targetNodeId = String(nodeId);
+  const targetGraphId = graphId == null ? null : String(graphId);
+  const seen = new Set();
+
+  function visit(graph) {
+    if (!graph || seen.has(graph)) return null;
+    seen.add(graph);
+    const matchesGraph =
+      targetGraphId == null || String(graph.id) === targetGraphId;
+    const nodes = graph._nodes || Object.values(graph._nodes_by_id || {});
+    for (const node of Array.isArray(nodes) ? nodes : []) {
+      if (matchesGraph && String(node?.id) === targetNodeId) return node;
+      const child = visit(node?.subgraph);
+      if (child) return child;
+    }
+    return null;
+  }
+
+  return visit(app.graph);
+}
+
 api.addEventListener("dirtybirds_set_loras", ({ detail }) => {
-  const node = app.graph?._nodes?.find(
-    (candidate) => String(candidate.id) === String(detail?.node_id),
-  );
+  // The library supplies both IDs.  Node IDs are graph-local, so looking only
+  // in app.graph can silently select a different node (or none) when a
+  // workflow contains nested graphs or another graph is active.
+  const node = findNodeForGraph(detail?.node_id, detail?.graph_id);
   node?._dbApplyLoras?.(detail?.loras, detail?.mode);
 });
 

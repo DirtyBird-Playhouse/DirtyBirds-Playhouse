@@ -151,16 +151,18 @@ def test_image_may_arrive_by_socket_or_by_pipe():
     schema = module.DirtyBirdsFinish.INPUT_TYPES()
 
     assert "image" not in schema["required"]
-    assert set(schema["optional"]) == {"image", "db_pipe"}
+    assert set(schema["optional"]) == {"db_pipe"}
 
     node = module.DirtyBirdsFinish()
     from_pipe = torch.rand((1, 8, 8, 3))
-    _, out = node.finish(db_pipe={"images": from_pipe})
+    (_finished_pipe,) = node.finish(db_pipe={"images": from_pipe})
+    out = _finished_pipe["images"]
     assert out is from_pipe, "the pipe's image must be used when none is wired"
 
     # An explicit wire beats whatever the chain is carrying.
     direct = torch.rand((1, 8, 8, 3))
-    _, out = node.finish(image=direct, db_pipe={"images": from_pipe})
+    (_finished_pipe,) = node.finish(image=direct, db_pipe={"images": from_pipe})
+    out = _finished_pipe["images"]
     assert out is direct
 
 
@@ -193,7 +195,8 @@ def test_every_pass_is_off_by_default():
     assert schema["sharpen"][1]["step"] == 0.05
 
     image = torch.rand((1, 8, 8, 3))
-    pipe, out = module.DirtyBirdsFinish().finish(image=image)
+    (pipe,) = module.DirtyBirdsFinish().finish(image=image)
+    out = pipe["images"]
     assert out is image
     assert pipe["images"] is image
 
@@ -204,9 +207,10 @@ def test_finish_passes_the_pipe_through_without_mutating_it():
     image = torch.rand((1, 8, 8, 3))
     source = {"images": None, "model": object(), "loader_settings": {"keep": True}}
 
-    pipe, out = module.DirtyBirdsFinish().finish(
+    (pipe,) = module.DirtyBirdsFinish().finish(
         image=image, sharpen=0.5, db_pipe=source
     )
+    out = pipe["images"]
 
     assert pipe is not source
     assert source["images"] is None, "input pipe was mutated"
@@ -219,7 +223,8 @@ def test_finish_passes_the_pipe_through_without_mutating_it():
 def test_finish_works_with_no_pipe_at_all():
     module = _load_module()
     image = torch.rand((1, 8, 8, 3))
-    pipe, out = module.DirtyBirdsFinish().finish(image=image, sharpen=0.5)
+    (pipe,) = module.DirtyBirdsFinish().finish(image=image, sharpen=0.5)
+    out = pipe["images"]
     assert pipe["images"] is out
 
 
@@ -265,14 +270,27 @@ def test_finish_ui_marks_fidelity_inert_for_non_codeformer():
     assert ".db-finish-inert" in css
 
 
-def test_face_detail_control_fits_existing_finish_node_height():
-    """The blend belongs in the shorter right column so saved nodes do not clip it."""
+def test_finish_ui_explains_upscale_size_relative_to_the_input():
+    """The visible helper must prevent model-factor multiplier confusion."""
+    source = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
+    assert "Output size:" in source
+    assert "model = native scale" in source
+    assert "1× = original" in source
+    assert "2× = double" in source
+    assert "db-finish-upscale-hint" in source
+
+
+def test_face_restore_strength_belongs_in_face_restore_section():
+    """Restoration strength is grouped with its model and fidelity controls."""
     source = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
 
-    assert 'makeSectionLabel("Face Detail")' in source
-    assert "right.append(\n        makeSectionLabel(\"Face Detail\")," in source
+    assert 'makeSectionLabel("Face Detail")' not in source
     left_body = source.split("left.append(", 1)[1].split(");", 1)[0]
-    assert "restoreStrengthField" not in left_body
+    restore_section = left_body.split('makeSectionLabel("Face Restore")', 1)[1]
+    assert restore_section.index("restore.row") < restore_section.index("restoreStrengthField")
+    assert restore_section.index("restoreStrengthField") < restore_section.index("fidelityField")
+    assert '"Strength",\n        widgets.face_restore_strength' in source
+    assert '"CodeFormer Fidelity",\n        widgets.codeformer_fidelity' in source
 
 
 # --------------------------------------------------------------------------- #
@@ -338,9 +356,26 @@ def test_preview_sends_a_before_and_an_after(monkeypatch):
         ui["db_compare_before"][0]["filename"] != ui["db_compare_after"][0]["filename"]
     )
     # The pipe/image return is unchanged by the preview.
-    pipe, final = out["result"]
+    (pipe,) = out["result"]
+    final = pipe["images"]
     assert pipe["images"] is final
     assert not torch.equal(final, image)
+
+
+def test_full_size_viewer_file_is_not_downscaled_like_inline_previews(monkeypatch):
+    _with_fake_preview(monkeypatch)
+    spec = importlib.util.spec_from_file_location("db_fullsize_compare", ROOT / "nodes" / "_compare.py")
+    compare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare)
+    before = torch.zeros((1, 600, 900, 3))
+    after = before + 0.1
+    ui = compare.compare_preview(before, after, full_size=True)
+    assert len(_FakePreviewImage.saved) == 3
+    assert max(_FakePreviewImage.saved[0].shape[1:3]) == 512
+    assert max(_FakePreviewImage.saved[1].shape[1:3]) == 512
+    assert _FakePreviewImage.saved[2] is after
+    assert _FakePreviewImage.saved[2].shape == (1, 600, 900, 3)
+    assert ui["db_compare_full"][0]["filename"] != ui["db_compare_after"][0]["filename"]
 
 
 def test_preview_failure_never_breaks_the_graph(monkeypatch):
@@ -378,12 +413,12 @@ def test_caption_names_what_actually_ran():
     assert "Sharpen" not in quiet and "CodeFormer" not in quiet
 
 
-def test_compare_is_click_to_flip_and_lives_in_the_shared_ui():
-    """A split view halves each image; the differences these passes make are too
-    small to judge that way. Both images occupy the same box and click flips."""
+def test_compare_is_a_shared_before_after_slider():
+    """The shared slider reveals aligned before/after images without resizing."""
     shared = (ROOT / "web" / "db_shared.js").read_text(encoding="utf-8")
     assert "export function makeCompareView" in shared
-    assert 'addEventListener("click"' in shared
+    assert 'slider.addEventListener("input", paint)' in shared
+    assert 'saved.style.clipPath = `inset(0 0 0 ${value}%)`' in shared
 
     finish = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
     assert "installComparePreview" in finish
@@ -391,7 +426,7 @@ def test_compare_is_click_to_flip_and_lives_in_the_shared_ui():
     assert "db-compare" not in finish, "compare markup belongs in db_shared.js"
 
     css = (ROOT / "web" / "css" / "style.css").read_text(encoding="utf-8")
-    for rule in (".db-compare", ".db-compare-img", ".db-compare-state"):
+    for rule in (".db-compare", ".db-image-wipe-slider", ".db-image-wipe-divider"):
         assert rule in css
 
 
@@ -584,14 +619,77 @@ def test_face_restore_strength_preserves_original_texture(monkeypatch):
             return restored
 
     monkeypatch.setattr(module, "FaceRestoreManager", FakeManager)
-    _, blended = module.DirtyBirdsFinish().finish(
+    (_finished_pipe,) = module.DirtyBirdsFinish().finish(
         image=original,
         face_restore="GFPGAN",
         face_restore_strength=0.25,
         sharpen=0,
     )
+    blended = _finished_pipe["images"]
 
     expected_source = original.to(device=restored.device, dtype=restored.dtype)
     assert blended.device == restored.device
     assert blended.dtype == restored.dtype
     assert torch.allclose(blended, torch.lerp(expected_source, restored, 0.25))
+
+
+def test_zero_restore_bypasses_model_and_preserves_exact_image(monkeypatch):
+    module = _load_module()
+    original = torch.rand((2, 12, 16, 3), dtype=torch.float64)
+    snapshot = original.clone()
+
+    class MustNotRun:
+        @classmethod
+        def get_instance(cls):
+            raise AssertionError("Restore zero must not load or run a face model")
+
+    monkeypatch.setattr(module, "FaceRestoreManager", MustNotRun)
+    captions = []
+    monkeypatch.setattr(module, "compare_preview", lambda before, after, caption, **kwargs:
+                        captions.append(caption))
+    for method in ("GFPGAN", "CodeFormer"):
+        (pipe,) = module.DirtyBirdsFinish().finish(
+            image=original, face_restore=method, face_restore_strength=0,
+            upscale_model="None", sharpen=0,
+        )
+        output = pipe["images"]
+        assert output is original
+        assert pipe["images"] is original
+        assert torch.equal(output, snapshot)
+        assert "Restore 0.00" in captions[-1]
+
+    # Bypass must also work when the optional restoration dependency is absent.
+    monkeypatch.setattr(module, "FaceRestoreManager", None)
+    (_finished_pipe,) = module.DirtyBirdsFinish().finish(
+        image=original, face_restore="GFPGAN", face_restore_strength=0, sharpen=0,
+    )
+    output = _finished_pipe["images"]
+    assert output is original
+
+
+def test_restore_point_one_and_point_seven_produce_different_images(monkeypatch):
+    module = _load_module()
+    original = torch.full((1, 8, 8, 3), 0.2)
+    restored = torch.full_like(original, 0.8)
+
+    class FakeManager:
+        @classmethod
+        def get_instance(cls):
+            return cls()
+
+        def restore(self, image, method, fidelity, align=True):
+            return restored
+
+    monkeypatch.setattr(module, "FaceRestoreManager", FakeManager)
+    monkeypatch.setattr(module, "compare_preview", lambda *args, **kwargs: None)
+    outputs = []
+    for strength in (0.1, 0.7):
+        (_finished_pipe,) = module.DirtyBirdsFinish().finish(
+            image=original, face_restore="GFPGAN",
+            face_restore_strength=strength, sharpen=0,
+        )
+        output = _finished_pipe["images"]
+        outputs.append(output)
+        assert torch.allclose(output, original * (1 - strength) + restored * strength)
+    assert not torch.equal(*outputs)
+    assert torch.equal(original, torch.full_like(original, 0.2))

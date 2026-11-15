@@ -101,7 +101,13 @@ def test_public_node_api_matches_the_reviewed_snapshot():
         assert display_map[registration_key] == expected["display"]
         assert _input_names(node_class) == expected["inputs"]
         assert _literal(_assignment(node_class.body, "RETURN_TYPES"), constants) == expected["return_types"]
-        assert _literal(_assignment(node_class.body, "RETURN_NAMES"), constants) == expected["return_names"]
+        try:
+            names = _literal(_assignment(node_class.body, "RETURN_NAMES"), constants)
+        except AssertionError:
+            # ComfyUI uses the type names when RETURN_NAMES is omitted (Seed
+            # Remote declares no outputs, so that default is an empty tuple).
+            names = expected["return_types"]
+        assert names == expected["return_names"]
         assert _literal(_assignment(node_class.body, "FUNCTION"), constants) == expected["function"]
         assert _literal(_assignment(node_class.body, "CATEGORY"), constants) == expected["category"]
         try:

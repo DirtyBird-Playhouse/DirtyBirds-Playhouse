@@ -12,7 +12,11 @@ so the catalog is simply "walk the same files the engine walks."
 import hashlib
 import os
 
-from .utils.wildcard_engine import WILDCARDS_DIR, _normalize_key, load_wildcard_dict
+from .utils.wildcard_engine import (
+    WILDCARDS_DIR,
+    _normalize_key,
+    load_prompt_wildcard_dict,
+)
 
 try:
     import yaml
@@ -85,19 +89,28 @@ def build_fingerprint():
 def build_catalog():
     """{"fingerprint": str, "items": [...]} for every wildcard key currently
     resolvable through __key__."""
-    wd = load_wildcard_dict()
+    wd = load_prompt_wildcard_dict()
     source_of = _collect_source_paths()
 
     items = []
     for key in sorted(wd.keys()):
         path = source_of.get(key, "")
+        is_dynamic_lora = key == "loras" and not path
         items.append(
             {
                 "key": key,
                 "token": f"__{key}__",
                 "segments": key.split("/"),
-                "sourcePath": os.path.relpath(path, WILDCARDS_DIR) if path else "",
-                "sourceType": _source_type(path) if path else "txt",
+                "sourcePath": (
+                    "ComfyUI LoRA folder"
+                    if is_dynamic_lora
+                    else (os.path.relpath(path, WILDCARDS_DIR) if path else "")
+                ),
+                "sourceType": (
+                    "loras"
+                    if is_dynamic_lora
+                    else (_source_type(path) if path else "txt")
+                ),
                 "entryCount": len(wd[key]),
             }
         )
@@ -106,7 +119,7 @@ def build_catalog():
 
 
 def build_preview(key, limit=20):
-    wd = load_wildcard_dict()
+    wd = load_prompt_wildcard_dict()
     norm = _normalize_key(key)
     values = wd.get(norm)
     if values is None:

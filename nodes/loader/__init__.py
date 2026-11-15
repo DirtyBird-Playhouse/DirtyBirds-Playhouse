@@ -3,6 +3,7 @@ import json
 import os
 import logging
 import random
+import re
 from collections import OrderedDict
 import folder_paths
 from aiohttp import web
@@ -20,11 +21,33 @@ from .dimension_store import (
     save_dimensions as persist_dimensions,
 )
 from .seed_util import resolve_seed
-from .._pipe_type import PIPE_TYPE
+from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 
 logger = logging.getLogger(__name__)
 
 BAKED_VAE = "Baked VAE"
+
+_PROMPT_LORA_RE = re.compile(
+    r"<lora:([^:>]+):([-\d.]+)(?::([-\d.]+))?>",
+    re.IGNORECASE,
+)
+
+
+def _extract_prompt_loras(text):
+    """Remove LoRA tags from prompt text and return their requested weights."""
+    found = []
+
+    def replace(match):
+        found.append(
+            (
+                match.group(1).strip(),
+                float(match.group(2)),
+                float(match.group(3) or match.group(2)),
+            )
+        )
+        return ""
+
+    return _PROMPT_LORA_RE.sub(replace, str(text or "")), found
 
 
 def _vae_options():
@@ -192,21 +215,11 @@ class DirtyBirdsLoader:
 
         return {
             "required": {
+                "db_pipe": (PIPE_INPUT,),
                 # Hidden – driven by workflow toggle in JS
                 "workflow": (["Text2Image", "Image2Image"], {"default": "Text2Image"}),
                 # Checkpoint dropdown
                 "ckpt_name": (ckpt_list,),
-                # Raw prompt strings — fed from Prompt Builder ("User Prompt")
-                # as input sockets (forceInput); the loader appends trigger words
-                # + embedding tokens, then encodes with the checkpoint's CLIP.
-                "positive": (
-                    "STRING",
-                    {"multiline": True, "default": "", "forceInput": True},
-                ),
-                "negative": (
-                    "STRING",
-                    {"multiline": True, "default": "", "forceInput": True},
-                ),
                 # Hidden – resolution pills
                 "dimension": ("STRING", {"default": dim_options[0]}),
                 # Hidden – inline LoRA picker (JSON array of selected loras)
@@ -249,8 +262,6 @@ class DirtyBirdsLoader:
                 ),
             },
             "optional": {
-                "image": ("IMAGE",),
-                "lora_stack": ("LORA_STACK",),  # chain from external stacker
                 # Embedding selection — wired from DirtyBirdsEmbeddingLoader or set inline
                 "pos_embedding": ("STRING", {"default": ""}),
                 "neg_embedding": ("STRING", {"default": ""}),
@@ -292,8 +303,8 @@ class DirtyBirdsLoader:
         self,
         workflow,
         ckpt_name,
-        positive="",
-        negative="",
+        positive=None,
+        negative=None,
         dimension="__random__",
         loras_data="[]",
         trigger_words_data="[]",
@@ -303,11 +314,24 @@ class DirtyBirdsLoader:
         seed_mode="fixed",
         clip_skip=1,
         vae_name=BAKED_VAE,
-        image=None,
         lora_stack=None,
         pos_embedding="",
         neg_embedding="",
+        db_pipe=None,
     ):
+        if db_pipe is None:
+            raise ValueError(
+                "Production Setup requires db_pipe. Connect The Script's db_pipe output."
+            )
+        incoming = db_pipe or {}
+        incoming_settings = incoming.get("loader_settings") or {}
+        if lora_stack is None:
+            lora_stack = incoming_settings.get("lora_stack")
+        if positive is None:
+            positive = incoming_settings.get("positive", "")
+        if negative is None:
+            negative = incoming_settings.get("negative", "")
+        image = incoming.get("images")
         # Seed mode. In "random" the sampling seed is re-rolled every run so each
         # generation differs (IS_CHANGED already forces re-execution); in "fixed"
         # the widget value is used verbatim for reproducibility. The chosen seed
@@ -398,12 +422,44 @@ class DirtyBirdsLoader:
                 continue
             combined_stack.append((resolved, float(sm), float(sc)))
 
+        external_stack_count = len(combined_stack) - inline_count
+
+        # Prompt Builder wildcards may emit standard LoRA tags. Resolve and
+        # apply those tags here, then remove them before CLIP sees the text so
+        # they do not become literal prompt tokens.
+        prompt_lora_paths = {path for path, _, _ in combined_stack}
+        prompt_lora_count = 0
+        for prompt_name, raw_prompt in (("positive", positive), ("negative", negative)):
+            cleaned_prompt, prompt_loras = _extract_prompt_loras(raw_prompt)
+            if prompt_name == "positive":
+                positive = cleaned_prompt
+            else:
+                negative = cleaned_prompt
+            for name, sm, sc in prompt_loras:
+                resolved_name = resolve_lora_filename(name)
+                resolved = folder_paths.get_full_path("loras", resolved_name)
+                if not resolved or not os.path.exists(resolved):
+                    logger.warning("[DirtyBirds] Prompt LoRA not found: %s", name)
+                    continue
+                if resolved in prompt_lora_paths:
+                    continue
+                prompt_lora_paths.add(resolved)
+                combined_stack.append((resolved, sm, sc))
+                prompt_lora_count += 1
+
+        if prompt_lora_count > 0:
+            logger.info(
+                "[DirtyBirds] Found %d LoRA tag(s) in prompt text",
+                prompt_lora_count,
+            )
+
         if combined_stack:
             logger.info(
-                "[DirtyBirds] Applying %d LoRA(s): %d inline + %d via lora_stack",
+                "[DirtyBirds] Applying %d LoRA(s): %d inline + %d prompt tag(s) + %d via lora_stack",
                 len(combined_stack),
                 inline_count,
-                len(combined_stack) - inline_count,
+                prompt_lora_count,
+                external_stack_count,
             )
             model, clip = _apply_lora_stack(model, clip, combined_stack)
 
@@ -506,7 +562,7 @@ class DirtyBirdsLoader:
             latent = {"samples": latent_tensor}
         else:
             if image is None:
-                raise ValueError("Image input is required for Image 2 Image mode.")
+                raise ValueError("Image 2 Image mode requires an image in db_pipe. Connect Image Loader through Prompt Builder.")
             if not torch.is_tensor(image):
                 raise ValueError("Image input must be a tensor.")
             if image.ndim != 4:
@@ -535,6 +591,7 @@ class DirtyBirdsLoader:
 
         # ── PIPE_LINE dict (Easy_Use compatible) ─────────────────────────────
         pipe = {
+            **incoming,
             # Core – required by all Easy_Use consumers
             "model": model,
             "clip": clip,
@@ -542,11 +599,12 @@ class DirtyBirdsLoader:
             "positive": positive_cond,
             "negative": negative_cond,
             "samples": latent,
-            "images": None,
+            "images": image,
             "seed": int(seed),
             "denoise": float(denoise),
             # Loader settings – read by pre-sampling / sampler nodes
             "loader_settings": {
+                **incoming_settings,
                 "ckpt_name": ckpt_name,
                 "clip_skip": int(clip_skip),
                 "vae_name": vae_name,
@@ -588,4 +646,4 @@ class DirtyBirdsLoader:
 # ---------------------------------------------------------------------------
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsLoader": DirtyBirdsLoader}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsLoader": "⚙️ Generation Setup"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsLoader": "🎬 Production Setup"}

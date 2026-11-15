@@ -208,15 +208,6 @@ class DirtyBirdsSavePrompt:
             },
             "optional": {
                 "pipe": (PIPE_INPUT,),
-                "images": ("IMAGE",),
-                "positive": (
-                    "STRING",
-                    {"multiline": True, "default": "", "forceInput": True},
-                ),
-                "negative": (
-                    "STRING",
-                    {"multiline": True, "default": "", "forceInput": True},
-                ),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -243,10 +234,6 @@ class DirtyBirdsSavePrompt:
     ):
         if images is None and pipe is not None:
             images = pipe.get("images")
-        if images is None:
-            raise ValueError(
-                "No images provided -- connect an IMAGE input or a pipe with images."
-            )
         pos_out = positive or ""
         neg_out = negative or ""
         if pipe:
@@ -257,6 +244,15 @@ class DirtyBirdsSavePrompt:
                 neg_out = str(ls.get("negative", "") or "")
         summary = generation_summary(pipe)
         settings_line = summary_line(summary)
+        if images is None or len(images) == 0:
+            return {
+                "ui": {
+                    "db_saved_images": [],
+                    "db_prompts_md": [pos_out, neg_out],
+                    "db_settings_md": [settings_line],
+                },
+                "result": (),
+            }
         full_output_folder, filename, counter, subfolder, filename_prefix = (
             folder_paths.get_save_image_path(
                 filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0]
@@ -298,7 +294,7 @@ class DirtyBirdsSavePrompt:
 
         return {
             "ui": {
-                "images": results,
+                "db_saved_images": results,
                 "db_prompts_md": [pos_out, neg_out],
                 "db_settings_md": [settings_line],
             },
@@ -307,4 +303,4 @@ class DirtyBirdsSavePrompt:
 
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsSavePrompt": DirtyBirdsSavePrompt}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsSavePrompt": "💾 Save Image & Prompt"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsSavePrompt": "💾 The Archive"}

@@ -87,7 +87,7 @@ def test_custom_resize_uses_exact_latent_friendly_dimensions(monkeypatch):
     source = Image.new("RGB", (640, 360))
     monkeypatch.setattr(image_loader, "_open_source", lambda *_: source)
 
-    image, _mask, _caption, _all_captions = image_loader.DirtyBirdsLoadImage().load(
+    (pipe,) = image_loader.DirtyBirdsLoadImage().load(
         image="ignored",
         resize=True,
         resize_mode="custom",
@@ -96,23 +96,31 @@ def test_custom_resize_uses_exact_latent_friendly_dimensions(monkeypatch):
         sharpen="off",
     )
 
-    # Outputs are just image + mask now; verify the resize via the image tensor
+    image, _mask, _caption = pipe["images"], pipe["mask"], pipe["caption"]
+    # Outputs ride in the pipe; verify the resize via the image tensor
     # shape ([B, H, W, C]).
     assert tuple(image.shape[1:3]) == (600, 800)
+    assert pipe["images"] is image
+    assert pipe["mask"] is _mask
+    assert pipe["caption"] == _caption
+    assert pipe["all_captions"] == _caption
 
 
 def test_allow_upscale_is_an_additive_optional_input():
     optional = image_loader.DirtyBirdsLoadImage.INPUT_TYPES()["optional"]
+    assert "db_pipe" in optional
     assert "allow_upscale" in optional
     assert optional["allow_upscale"][1]["default"] is False
     assert optional["sharpen"][1]["default"] == "auto"
     assert optional["caption_mode"][0] == ["off", "single", "batch_folder"]
     assert optional["caption_provider"][0] == [
         "joycaption_local",
-        "openai_host",
+        "lm_studio",
+        "dirtybirds_local_lm",
         "nvidia",
     ]
     assert optional["caption_provider"][1]["default"] == "joycaption_local"
+    assert optional["caption_endpoint"][1]["default"] == "http://127.0.0.1:1234/v1"
     assert optional["caption_quantization"][1]["default"] == "4bit"
     assert optional["caption_temperature"][1] == {
         "default": 0.6,
@@ -121,11 +129,35 @@ def test_allow_upscale_is_an_additive_optional_input():
         "step": 0.05,
     }
     assert image_loader.DirtyBirdsLoadImage.RETURN_NAMES == (
-        "image",
-        "mask",
-        "caption",
-        "all_captions",
+        "db_pipe",
     )
+
+
+def test_reference_room_is_optional_and_merges_only_image_fields(monkeypatch):
+    base = {
+        "model": object(),
+        "positive": "positive",
+        "loader_settings": {"keep": True},
+    }
+    node = image_loader.DirtyBirdsLoadImage()
+
+    (empty_result,) = node.load(image="", caption_mode="off", db_pipe=base)
+    assert empty_result == base
+    assert empty_result is not base
+
+    monkeypatch.setattr(image_loader, "_open_source", lambda *_: Image.new("RGB", (16, 16)))
+    (merged,) = node.load(image="reference.png", sharpen="off", db_pipe=base)
+    assert merged["model"] is base["model"]
+    assert merged["positive"] == "positive"
+    assert merged["loader_settings"] is base["loader_settings"]
+    assert tuple(merged["images"].shape) == (1, 16, 16, 3)
+    assert "images" not in base
+
+
+def test_reference_room_allows_empty_source_only_when_captioning_is_off():
+    validate = image_loader.DirtyBirdsLoadImage.VALIDATE_INPUTS
+    assert validate(image="", caption_mode="off") is True
+    assert "Captioning requires an image" in validate(image="", caption_mode="single")
 
 
 def test_single_caption_uses_nvidia_chat_completions(monkeypatch):
@@ -161,8 +193,39 @@ def test_single_caption_uses_nvidia_chat_completions(monkeypatch):
     assert result == "a red square"
     assert seen["url"].endswith("/v1/chat/completions")
     assert seen["auth"] == "Bearer secret"
+    assert "max_tokens" not in seen["payload"]
+    assert "top_p" not in seen["payload"]
+    assert seen["payload"]["stream"] is False
     image_part = seen["payload"]["messages"][0]["content"][1]
     assert image_part["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_streamed_caption_concatenates_openai_content_deltas(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return (
+                b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"a red "}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"square"}}]}\n\n'
+                b'data: [DONE]\n\n'
+            )
+
+    monkeypatch.setattr(
+        captioning.urllib.request, "urlopen", lambda *_, **__: Response()
+    )
+    monkeypatch.setattr(captioning.time, "sleep", lambda *_: None)
+    captioning._CACHE.clear()
+    captioning._LAST_REQUEST = 0.0
+
+    assert captioning.caption_image(
+        Image.new("RGB", (16, 16), "red"), "secret", use_cache=False
+    ) == "a red square"
 
 
 def test_image_loader_passes_assembled_style_prompt_to_caption_backend(monkeypatch):
@@ -179,7 +242,7 @@ def test_image_loader_passes_assembled_style_prompt_to_caption_backend(monkeypat
     monkeypatch.setattr(image_loader, "_open_source", lambda *_: source)
     monkeypatch.setattr(captioning, "caption_image_local", fake_caption)
 
-    image_loader.DirtyBirdsLoadImage().load(
+    result = image_loader.DirtyBirdsLoadImage().load(
         image="ignored",
         caption_mode="single",
         caption_provider="joycaption_local",
@@ -189,9 +252,24 @@ def test_image_loader_passes_assembled_style_prompt_to_caption_backend(monkeypat
     )
 
     assert seen["prompt"].startswith(
-        "Describe this image using booru-style comma-separated tags."
+        "Generate only comma-separated Danbooru tags (lowercase_underscores)."
     )
-    assert "Focus on clothing, pose." in seen["prompt"]
+    assert "Include information about clothing." in seen["prompt"]
+    assert "Include information about pose." in seen["prompt"]
+    assert result[0]["caption"] == "caption"
+    assert result[0]["caption"] == "caption"
+
+
+def test_caption_socket_returns_complete_batch_report(monkeypatch):
+    monkeypatch.setitem(sys.modules, f"{_ensure_image_package()}.captioning", captioning)
+    monkeypatch.setattr(image_loader, "_open_source", lambda *_: Image.new("RGB", (16, 16)))
+    monkeypatch.setattr(captioning, "caption_directory_local", lambda *_, **__: [
+        ("first.png", "A red bird."), ("second.png", "A blue bird.")])
+    result = image_loader.DirtyBirdsLoadImage().load(
+        image="ignored", caption_mode="batch_folder", caption_provider="joycaption_local")
+    expected = "first.png -> A red bird.\nsecond.png -> A blue bird."
+    assert result[0]["caption"] == expected
+    assert result[0]["caption"] == expected
 
 
 def test_disabled_caption_field_is_explicitly_excluded():
@@ -200,8 +278,8 @@ def test_disabled_caption_field_is_explicitly_excluded():
         {"clothing": True, "background": False},
     )
 
-    assert "Focus on clothing." in prompt
-    assert "Do not mention or describe background." in prompt
+    assert "Include information about clothing." in prompt
+    assert "Do not include information about background." in prompt
 
 
 def test_batch_caption_writes_sidecars_and_skips_existing(monkeypatch):

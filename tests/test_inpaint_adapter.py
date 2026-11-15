@@ -80,9 +80,10 @@ def test_inpaint_routes_pipe_and_mask_without_mutating_input(monkeypatch):
     mask[:, 4:12, 6:18] = 1
     source = _pipe()
 
-    result_pipe, result_image, result_latent = module.DirtyBirdsInpaint().inpaint(
+    source["images"] = image
+    source["mask"] = mask
+    (result_pipe,) = module.DirtyBirdsInpaint().inpaint(
         source,
-        image,
         "",
         0.5,
         42,
@@ -94,11 +95,12 @@ def test_inpaint_routes_pipe_and_mask_without_mutating_input(monkeypatch):
         0,
         "Image First",
         1,
-        mask=mask,  # 0 refine passes, no feather -> exact
     )
 
+    result_image = result_pipe["images"]
+    result_latent = result_pipe["samples"]
     assert result_pipe is not source
-    assert source["images"] is None  # input pipe untouched
+    assert source["images"] is image  # input pipe untouched
     assert result_pipe["images"] is result_image
     assert result_pipe["samples"] is result_latent
     assert result_pipe["seed"] == 42
@@ -116,8 +118,7 @@ def test_refinement_adds_passes_and_zero_is_single_pass(monkeypatch):
     monkeypatch.setattr(module, "_core_sample", _fake_core(calls))
     mask = torch.ones((1, 16, 24))
     module.DirtyBirdsInpaint().inpaint(
-        _pipe(),
-        torch.zeros((1, 16, 24, 3)),
+        dict(_pipe(), images=torch.zeros((1, 16, 24, 3))),
         "",
         0.5,
         7,
@@ -138,8 +139,7 @@ def test_refinement_adds_passes_and_zero_is_single_pass(monkeypatch):
 
     calls.clear()
     module.DirtyBirdsInpaint().inpaint(
-        _pipe(),
-        torch.zeros((1, 16, 24, 3)),
+        dict(_pipe(), images=torch.zeros((1, 16, 24, 3))),
         "",
         0.5,
         7,
@@ -193,8 +193,7 @@ def test_inpaint_applies_grow_to_the_sampled_mask(monkeypatch):
     mask = torch.zeros((1, 16, 24))
     mask[:, 6:10, 8:12] = 1
     module.DirtyBirdsInpaint().inpaint(
-        _pipe(),
-        torch.zeros((1, 16, 24, 3)),
+        dict(_pipe(), images=torch.zeros((1, 16, 24, 3))),
         "",
         0.5,
         1,
@@ -227,8 +226,7 @@ def test_internal_segmentation_creates_mask_when_override_absent(monkeypatch):
 
     monkeypatch.setattr(module, "_segment_image", fake_segment)
     module.DirtyBirdsInpaint().inpaint(
-        _pipe(),
-        torch.zeros((1, 16, 24, 3)),
+        dict(_pipe(), images=torch.zeros((1, 16, 24, 3))),
         "jacket",
         0.65,
         1,
@@ -249,8 +247,7 @@ def test_missing_mask_and_prompt_is_actionable():
     module = _load_module()
     with pytest.raises(ValueError, match="describe the area to replace"):
         module.DirtyBirdsInpaint().inpaint(
-            _pipe(),
-            torch.zeros((1, 16, 24, 3)),
+            dict(_pipe(), images=torch.zeros((1, 16, 24, 3))),
             "",
             0.5,
             1,

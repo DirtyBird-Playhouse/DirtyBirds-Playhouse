@@ -19,7 +19,6 @@ import {
   makeButton,
   makeTextarea,
   makeInput,
-  openImageViewer,
   reserveHeight,
   DOM_WIDGET_CHROME,
 } from "./db_shared.js";
@@ -154,28 +153,11 @@ app.registerExtension({
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "DirtyBirdsSavePrompt") return;
 
-    // The saved image renders in this node's own "Saved Image" panel. As an
-    // OUTPUT_NODE the frontend also attaches its native "$$canvas-image-preview"
-    // widget, which draws the images at the node's foot (outside our panel).
-    // Suppress that native preview entirely so the image only shows under the
-    // heading. (onDrawBackground is where core re-adds the widget.)
-    const onDrawBackground = nodeType.prototype.onDrawBackground;
-    nodeType.prototype.onDrawBackground = function () {
-      const ws = this.widgets;
-      if (Array.isArray(ws)) {
-        const i = ws.findIndex((w) => w?.name === "$$canvas-image-preview");
-        if (i > -1) {
-          ws[i].onRemove?.();
-          ws.splice(i, 1);
-        }
-      }
-      this.imgs = null;
-      this.preview = null;
-    };
-
     const onExecuted = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (message) {
-      onExecuted?.apply(this, arguments);
+      // Older cached results may still carry native preview images.
+      const { images: _images, ...details } = message || {};
+      onExecuted?.call(this, details);
       const prompts = message?.db_prompts_md;
       const settings = message?.db_settings_md;
       if (Array.isArray(settings)) this._dbSaveSettings = settings[0] || "";
@@ -184,12 +166,7 @@ app.registerExtension({
         this._dbSaveNegative = prompts[1] || "";
         this._dbSavePaint?.();
       }
-      const imgs = message?.images;
-      if (Array.isArray(imgs)) this._dbSavePaintImages?.(imgs);
-      // A run just delivered a result -> reveal it (the panel is collapsed by
-      // default, which otherwise makes a successful save look like it did nothing).
-      if (Array.isArray(prompts) || Array.isArray(imgs))
-        this._dbSaveReveal?.();
+      if (Array.isArray(prompts)) this._dbSaveReveal?.();
     };
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;
@@ -224,17 +201,19 @@ app.registerExtension({
 
       const promptBox = makeTextarea();
       promptBox.className = "db-script-textarea db-saveprompt-markdown";
-      promptBox.readOnly = true;
+      promptBox.setAttribute("aria-label", "Prompt to save");
+      promptBox.placeholder = "Edit the positive prompt before saving";
       promptBox.spellcheck = false;
+      promptBox.addEventListener("input", () => {
+        node._dbSavePositive = promptBox.value;
+      });
+      const promptDetails = document.createElement("div");
+      promptDetails.className = "db-saveprompt-details";
 
-      const imageLabel = makeSectionLabel("Saved Image");
-      const imagePanel = document.createElement("div");
-      imagePanel.className = "db-url-preview db-saveprompt-image";
-      imagePanel.style.display = "none";
       const previewContent = document.createElement("div");
       previewContent.className = "db-collapsible-content";
       previewContent.style.display = "none";
-      previewContent.append(promptBox, imageLabel, imagePanel);
+      previewContent.append(makeSectionLabel("Prompt to save"), promptBox, promptDetails);
       const previewSection = makeCollapsibleSectionLabel("Saved Output", {
         expanded: false,
         onChange: (expanded) => {
@@ -347,27 +326,9 @@ app.registerExtension({
       });
 
       savePromptBtn.addEventListener("click", async () => {
-        // Pull prompt from Prompt Builder if this node's own inputs are empty.
-        let positive = (
-          posWidget?.value ||
-          node._dbSavePositive ||
-          ""
-        ).trim();
-        if (!positive) {
-          const dt = (app.graph?._nodes || []).find(
-            (n) =>
-              n.comfyClass === "DirtyBirdsPrompt" ||
-              n.type === "DirtyBirdsPrompt",
-          );
-          if (dt) {
-            positive = (
-              dt._dbResolvedPositive ||
-              dt._dbPositiveTextarea?.value ||
-              dt.widgets?.find((w) => w.name === "positive")?.value ||
-              ""
-            ).trim();
-          }
-        }
+        // Save exactly the editor contents; clearing it must not restore an
+        // upstream prompt or silently save the previous run's text.
+        const positive = promptBox.value.trim();
         if (!positive) {
           status.textContent = "Positive prompt is empty.";
           status.dataset.tone = "err";
@@ -410,25 +371,11 @@ app.registerExtension({
       );
       syncPromptFile();
 
-      // Hand-maintained CONTENT heights, because nothing measures the panel any
-      // more. They are reserved through reserveHeight() below, so they stay
-      // honest numbers about what the rows need.
-      //   COLLAPSED  "Save Location" 16 + settings block 132 + "Saved Output" 16
-      //              + two 6px gaps                                       = 176
-      //   EXPANDED   + prompt textarea 110 + "Saved Image" 16 + gaps      = 314
-      //   WITH_IMAGE + the saved image thumbnail 150 + gap                = 470
-      // Adding a row to the panel means bumping these. They were re-measured by
-      // hand in a live ComfyUI (the same way the constants in jsdirtybirds.js
-      // were); the old 210/420/620 were guesses that left the Save Prompt button
-      // and the status line drawn through the foot of the node.
+      // Prompt details only; Finish owns the image comparison preview.
       const PANEL_COLLAPSED = 176;
-      const PANEL_EXPANDED = 314;
-      const PANEL_WITH_IMAGE = 470;
-      let hasImage = false;
-      const panelMinHeight = () => {
-        if (!previewSection.isExpanded()) return PANEL_COLLAPSED;
-        return hasImage ? PANEL_WITH_IMAGE : PANEL_EXPANDED;
-      };
+      const PANEL_EXPANDED = 292;
+      const panelMinHeight = () =>
+        previewSection.isExpanded() ? PANEL_EXPANDED : PANEL_COLLAPSED;
 
       // Node height above and below the panel: the title bar, the node's own
       // padding, and ComfyUI's per-widget chrome. syncPanelH's floor uses the
@@ -448,9 +395,9 @@ app.registerExtension({
       );
 
       node._dbSavePaint = () => {
-        let positive = posWidget?.value || node._dbSavePositive || "";
+        let positive = node._dbSavePositive ?? posWidget?.value ?? "";
         let negative = negWidget?.value || node._dbSaveNegative || "";
-        if (!positive.trim()) {
+        if (!positive.trim() && node._dbSavePositive == null) {
           const dt = (app.graph?._nodes || []).find(
             (n) =>
               n.comfyClass === "DirtyBirdsPrompt" ||
@@ -470,54 +417,16 @@ app.registerExtension({
               "";
           }
         }
-        promptBox.value = markdownPrompt(
-          positive,
-          negative,
-          node._dbSaveSettings,
-        );
+        promptBox.value = positive;
+        promptDetails.textContent = [
+          negative ? `Negative: ${negative}` : "",
+          node._dbSaveSettings || "",
+        ].filter(Boolean).join("\n");
         syncPanelH();
       };
 
       node._dbSaveReveal = () => {
         if (!previewSection.isExpanded()) previewSection.setExpanded(true);
-      };
-
-      node._dbSavePaintImages = (imgs) => {
-        imagePanel.innerHTML = "";
-        hasImage = Boolean(imgs && imgs.length);
-        if (!hasImage) {
-          imagePanel.style.display = "none";
-          syncPanelH();
-          return;
-        }
-        // Every image in the batch, not just the last one. A batch of two used
-        // to render one and silently drop the other. More than one gets a
-        // horizontal strip you can scroll; a single image fills the panel as
-        // before.
-        const rand = Date.now();
-        const rendered = [];
-        imgs.forEach((info, index) => {
-          const img = document.createElement("img");
-          const q = `filename=${encodeURIComponent(info.filename)}&subfolder=${encodeURIComponent(info.subfolder || "")}&type=${encodeURIComponent(info.type || "output")}&rand=${rand}`;
-          img.src = `/view?${q}`;
-          if (index === 0) img.onload = syncPanelH;
-          // Same gesture as ComfyUI's Preview Image node. The whole batch is
-          // handed over so the gallery can page through it from wherever you
-          // opened it.
-          img.style.cursor = "zoom-in";
-          img.title =
-            imgs.length > 1
-              ? `Image ${index + 1} of ${imgs.length} — double-click to view full size`
-              : "Double-click to view full size";
-          img.addEventListener("dblclick", () =>
-            openImageViewer(node, rendered, index),
-          );
-          rendered.push(img);
-          imagePanel.append(img);
-        });
-        imagePanel.classList.toggle("db-saveprompt-image-strip", imgs.length > 1);
-        imagePanel.style.display = "flex";
-        syncPanelH();
       };
 
       // Width, and the height the panel is allowed to occupy. Dragging the node

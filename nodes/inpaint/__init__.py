@@ -335,7 +335,6 @@ class DirtyBirdsInpaint:
         return {
             "required": {
                 "db_pipe": (PIPE_INPUT,),
-                "image": ("IMAGE",),
                 "segment_prompt": (
                     "STRING",
                     {
@@ -396,15 +395,12 @@ class DirtyBirdsInpaint:
                 # reaches slightly past the segmentation edge.
                 "grow_mask": ("INT", {"default": 4, "min": -64, "max": 256, "step": 1}),
             },
-            "optional": {
-                "mask": ("MASK",),
-            },
             # Needed to address the live mask push at the node that produced it.
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    RETURN_TYPES = (PIPE_TYPE, "IMAGE", "LATENT")
-    RETURN_NAMES = ("db_pipe", "image", "latent")
+    RETURN_TYPES = (PIPE_TYPE,)
+    RETURN_NAMES = ("db_pipe",)
     FUNCTION = "inpaint"
     CATEGORY = "DirtyBirds"
     # See the note on DirtyBirdsFinish: a node returning a `ui` payload has to
@@ -414,7 +410,6 @@ class DirtyBirdsInpaint:
     def inpaint(
         self,
         db_pipe,
-        image,
         segment_prompt,
         confidence,
         seed,
@@ -429,6 +424,7 @@ class DirtyBirdsInpaint:
         grow_mask=0,
         mask=None,
         unique_id=None,
+        image=None,
     ):
         pipe = dict(db_pipe or {})
         missing = [
@@ -441,6 +437,16 @@ class DirtyBirdsInpaint:
                 "db_pipe is missing required inpainting data: " + ", ".join(missing)
             )
 
+        if image is None:
+            image = pipe.get("images")
+        if image is None:
+            raise ValueError("Inpainting requires an image in db_pipe.")
+        if mask is None:
+            mask = pipe.get("mask")
+            # Image Loader emits an empty alpha mask for opaque images. It must
+            # not suppress text-prompted segmentation when there is no mask.
+            if mask is not None and not torch.any(mask > 0):
+                mask = None
         image = _prepare_image(image)
         # Recorded before the branch below reassigns `mask`.
         mask_source = "mask input" if mask is not None else "SAM3"
@@ -481,10 +487,11 @@ class DirtyBirdsInpaint:
 
         pipe["samples"] = sampled
         pipe["images"] = final_image
+        pipe["mask"] = mask
         pipe["seed"] = int(seed)
         pipe["denoise"] = float(denoise)
         pipe["loader_settings"] = copy.copy(pipe.get("loader_settings") or {})
-        result = (pipe, final_image, sampled)
+        result = (pipe,)
 
         # The preview box already showed the mask overlay while this was
         # sampling; the run ends by replacing it with the finished image. No
@@ -503,4 +510,4 @@ class DirtyBirdsInpaint:
 
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsInpaint": DirtyBirdsInpaint}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsInpaint": "🖌️ Inpainting"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsInpaint": "🖌️ Scene Rewrite"}

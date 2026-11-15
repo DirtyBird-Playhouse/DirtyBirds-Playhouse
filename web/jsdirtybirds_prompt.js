@@ -20,6 +20,7 @@ import {
   hideWidget as hideWidgetShared,
   makeCollapsibleSectionLabel,
   makeButton,
+  makeInput,
   makeTextarea,
   makeSegment,
   reserveHeight,
@@ -64,20 +65,9 @@ app.registerExtension({
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "DirtyBirdsPrompt") return;
 
-    // Strip the long-removed public "cycler_text" output off graphs saved when
-    // it still existed. Matches by name on purpose: the current socket is
-    // "cycler_line" and must NOT be caught here. Never rename it to
-    // "cycler_text" or this migration will silently delete it on every load.
-    function removeLegacyCyclerOutput(node) {
-      for (let i = (node.outputs?.length || 0) - 1; i >= 0; i--) {
-        if (node.outputs[i]?.name === "cycler_text") node.removeOutput?.(i);
-      }
-    }
-
     const onConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
       const result = onConfigure?.apply(this, arguments);
-      removeLegacyCyclerOutput(this);
       requestAnimationFrame(() => {
         this._dbRestoreToyboxState?.();
         this._dbMigratePromptLayout?.();
@@ -100,10 +90,6 @@ app.registerExtension({
     nodeType.prototype.onNodeCreated = function () {
       onNodeCreated?.apply(this, arguments);
       const node = this;
-      // Drop the former public cycler output from saved nodes. The active line
-      // now leaves on the "cycler_line" socket, wired straight to Sampler &
-      // Picker for the text overlay.
-      removeLegacyCyclerOutput(node);
       node.color = DB_COLOR;
       node.bgcolor = DB_BGCOLOR;
       // Keep the body large enough for its controls. ComfyUI owns DOM-widget
@@ -111,7 +97,9 @@ app.registerExtension({
       // The Step row is a full .db-prompt-seed-row (32px) plus the 6px column
       // gap, so it costs 38 — not the 22 first guessed, which left it colliding
       // with the Prompt Tools header below.
-      const DB_PANEL_MIN_H = 380;
+      // The preview now gets enough room to read several prompt lines without
+      // immediately scrolling, so the node minimum grows with it.
+      const DB_PANEL_MIN_H = 444;
       const DB_TOYBOX_EXPANDED_H = 34;
       const DB_CHROME_H = 80;
       const DB_MIN_H = DB_PANEL_MIN_H + DB_CHROME_H;
@@ -168,23 +156,6 @@ app.registerExtension({
       hideBackingWidget(negWidget);
       hideBackingWidget(cyclerTextWidget);
 
-      // Display-only slot labels for the optional concat inputs; the underlying
-      // input names (concat_positive/negative) stay intact so links don't break.
-      // Set both `label` and `localized_name` (newer ComfyUI reads the latter),
-      // and re-apply on the next frame since optional slots may populate late.
-      function applyInputLabels() {
-        const map = { concat_positive: "add +", concat_negative: "add -" };
-        (node.inputs || []).forEach((slot) => {
-          if (map[slot.name]) {
-            slot.label = map[slot.name];
-            slot.localized_name = map[slot.name];
-          }
-        });
-        node.setDirtyCanvas(true, true);
-      }
-      applyInputLabels();
-      requestAnimationFrame(applyInputLabels);
-
       // Track which prompt box was last focused so inserts land in the right one.
       node._dbLastPromptWidget = posWidget;
       node._dbLastPromptTextarea = null;
@@ -214,6 +185,7 @@ app.registerExtension({
       const rerollWidget = hideWidget("reroll_each_run");
       const stepEnabledWidget = hideWidget("step_enabled");
       const stepWidget = hideWidget("wildcard_step");
+      const cyclerOverlayCharsWidget = hideWidget("cycler_overlay_chars");
       hideWidget("control_after_generate");
       // Dropping the dress_state widget shifts every later widget's position by
       // one, and ComfyUI restores saved workflows BY POSITION. A graph saved
@@ -335,12 +307,20 @@ app.registerExtension({
 
       // ── "Load Prompt" button → menu of saved positive prompts ────────────
       function normalizePromptItems(data) {
-        if (Array.isArray(data?.items)) return data.items;
-        return (data?.prompts || []).map((text, i) => ({
+        const items = Array.isArray(data?.items) ? data.items : (data?.prompts || []).map((text, i) => ({
           file: "",
           line: i + 1,
           text,
         }));
+        const counts = new Map();
+        return items.map((item) => {
+          const file = item.file || "";
+          const number = (counts.get(file) || 0) + 1;
+          counts.set(file, number);
+          // Display numbering is independent of the physical line used by
+          // delete-saved-prompt, which can include blank lines.
+          return { ...item, number };
+        });
       }
 
       let loadBtn = null;
@@ -348,7 +328,7 @@ app.registerExtension({
       function setLoadPromptSource(item) {
         if (!loadBtn) return;
         const file = item?.file ? `${item.file}:` : "";
-        const line = item?.line ?? "?";
+        const line = item?.number ?? item?.line ?? "?";
         loadBtn.innerHTML = `<span>📥</span><span class="db-load-prompt-source">${escapeHTML(file)}#${line}</span>`;
         loadBtn.title = `${item?.file || "prompt file"}:${line}`;
         // Highlight while a prompt source is loaded so its on-state reads at a
@@ -411,13 +391,13 @@ app.registerExtension({
         label.className = "db-prompt-file-label";
         const prefix = document.createElement("span");
         prefix.className = "db-prompt-file-line";
-        prefix.textContent = `${item.file ? item.file + ":" : ""}#${item.line ?? "?"}`;
+        prefix.textContent = `${item.file ? item.file + ":" : ""}#${item.number ?? item.line ?? "?"}`;
         const text = document.createElement("span");
         text.className = "db-prompt-file-text";
         text.textContent = String(item.text || "");
         label.append(prefix, text);
         row.appendChild(label);
-        row.title = `${item.file || "prompt file"}:${item.line}\n${item.text}`;
+        row.title = `${item.file || "prompt file"}:#${item.number ?? item.line}\n${item.text}`;
 
         if (onDelete) {
           const actions = document.createElement("div");
@@ -698,9 +678,9 @@ app.registerExtension({
         applyToyboxState(expanded, false);
       };
       node._dbMigratePromptLayout = () => {
-        // 4: the Step row made the panel taller. Without a bump, a graph saved
-        // at the old height keeps it and the row stays overlapped.
-        const layoutVersion = 4;
+        // 5: the larger prompt preview made the panel taller. Without a bump,
+        // a graph saved at the old height keeps it and the preview overflows.
+        const layoutVersion = 5;
         node.properties = node.properties || {};
         if (
           Number(node.properties.db_prompt_layout_version || 0) >= layoutVersion
@@ -725,15 +705,22 @@ app.registerExtension({
         }
       }
 
-      function currentImageUrl() {
-        const peepShow = (app.graph?._nodes || []).find(
-          (n) =>
-            n.comfyClass === "DirtyBirdsLoadImage" ||
+      function currentImageLoader() {
+        // Booru follows the loader the user most recently edited, rather than
+        // silently reading an older post from the first loader in the graph.
+        return (app.graph?._nodes || []).filter(
+          (n) => n.comfyClass === "DirtyBirdsLoadImage" ||
             n.type === "DirtyBirdsLoadImage",
-        );
+        ).reduce((latest, candidate) =>
+          !latest || (candidate._dbImageSourceChangedAt || 0) >
+            (latest._dbImageSourceChangedAt || 0) ? candidate : latest, null);
+      }
+
+      function currentImageUrl() {
+        const peepShow = currentImageLoader();
         if (!peepShow) return "";
         const urlW = peepShow.widgets?.find((w) => w.name === "image_url");
-        const u = String(urlW?.value || "").trim();
+        const u = String(peepShow._dbGetImageUrl?.() ?? urlW?.value ?? "").trim();
         if (u) return absolutize(u);
         const imageW = peepShow.widgets?.find((w) => w.name === "image");
         const filename = String(imageW?.value || "").trim();
@@ -744,29 +731,28 @@ app.registerExtension({
         return absolutize(String(peepShow.imgs?.[0]?.src || "").trim());
       }
 
+      function isAibooruPostUrl(url) {
+        return /^https:\/\/(?:www\.)?aibooru\.online\/(?:posts\/\d+|post\/show\/\d+)/i.test(
+          String(url || "").trim(),
+        );
+      }
+
       const booruBtn = makeButton();
       booruBtn.className = "db-lib-btn db-lora-add-open-btn";
       booruBtn.textContent = "Booru";
       booruBtn.addEventListener("click", async () => {
         const url = currentImageUrl();
-        if (!url)
-          return showOptionsFlyout(
-            "Booru",
-            [
-              {
-                value: "",
-                label: "No image URL -- load one in Image Loader",
-                glyph: "⚠",
-              },
-            ],
-            "",
-            () => {},
-          );
+        if (!isAibooruPostUrl(url)) return openBooruHelperFlyout();
         const flyout = openCaptionFlyout("Booru Tags", booruBtn);
         flyout.setStatus("Fetching AIBooru tags...");
         const data = await fetchJSON(
           `/dirtybirds/aibooru-post-tags?url=${encodeURIComponent(url)}`,
+          { cache: "no-store" },
         );
+        if (url !== currentImageUrl()) {
+          flyout.setStatus("Image source changed. Click Booru for the new post.");
+          return;
+        }
         const tags = data?.tags || [];
         if (!tags.length) {
           flyout.setStatus(data?.error || "No tags found.", "err");
@@ -816,10 +802,47 @@ app.registerExtension({
         };
       }
 
+      function openBooruHelperFlyout() {
+        const loader = currentImageLoader();
+        const flyout = openCaptionFlyout("Booru setup", booruBtn);
+        const body = document.createElement("div");
+        body.className = "db-url-tools-status";
+        body.style.padding = "0 12px 12px";
+        body.textContent = loader
+          ? "Paste an AIBooru post URL below. It will load into Image Loader, show its preview, then you can click Booru again."
+          : "Add an Image Loader node first, then paste an AIBooru post URL there.";
+        if (!loader) {
+          flyout.el.after(body);
+          return;
+        }
+
+        const input = makeInput();
+        input.className = "db-text-input";
+        input.placeholder = "https://aibooru.online/posts/12345";
+        input.style.cssText = "margin:0 12px 8px;width:calc(100% - 24px);";
+        const load = makeButton();
+        load.className = "db-lib-btn db-lora-add-open-btn";
+        load.textContent = "Load in Image Loader";
+        load.style.cssText = "margin:0 12px 12px;width:calc(100% - 24px);";
+        load.addEventListener("click", () => {
+          const source = input.value.trim();
+          if (!isAibooruPostUrl(source)) {
+            body.textContent = "Use an AIBooru post URL, for example https://aibooru.online/posts/12345.";
+            body.dataset.tone = "err";
+            return;
+          }
+          loader._dbSetImageUrl?.(source);
+          flyout.close();
+        });
+        flyout.el.after(body, input, load);
+        input.focus();
+      }
+
       function paintImageToolAvailability() {
-        const available = !!currentImageUrl();
-        booruBtn.disabled = !available;
-        booruBtn.title = available ? "" : "Load an image in Image Loader first";
+        booruBtn.disabled = false;
+        booruBtn.title = currentImageUrl()
+          ? "Replace the active prompt with AIBooru tags"
+          : "Set up Image Loader for AIBooru tags";
       }
       window.addEventListener(
         "dirtybirds:image-source-changed",
@@ -868,6 +891,7 @@ app.registerExtension({
         const title = document.createElement("span");
         title.className = "db-flyout-title";
         title.textContent = "The Cycler";
+        title.title = "Compare prompt additions using the same seed and resolution for every line in a run.";
         const closeBtn = makeButton();
         closeBtn.className = "db-flyout-close";
         closeBtn.textContent = "✕";
@@ -904,8 +928,23 @@ app.registerExtension({
         closeBtn.addEventListener("click", close);
         done.addEventListener("click", close);
         overlay.addEventListener("click", close);
+        const limitRow = document.createElement("label");
+        limitRow.className = "db-cycler-overlay-limit";
+        const limitLabel = document.createElement("span");
+        limitLabel.textContent = "Overlay characters (0 = unlimited)";
+        const limitInput = makeInput("number", cyclerOverlayCharsWidget?.value ?? 0);
+        limitInput.min = "0";
+        limitInput.max = "100000";
+        limitInput.step = "1";
+        limitInput.title = "Keep the first N characters for the overlay. The full line is used for generation.";
+        limitInput.addEventListener("input", () => {
+          const value = Math.min(100000, Math.max(0, Math.trunc(Number(limitInput.value) || 0)));
+          if (cyclerOverlayCharsWidget) cyclerOverlayCharsWidget.value = value;
+          node.setDirtyCanvas(true, true);
+        });
+        limitRow.append(limitLabel, limitInput);
         footer.append(count, done);
-        flyout.append(header, editor, footer);
+        flyout.append(header, editor, limitRow, footer);
         document.body.append(overlay, flyout);
         sync();
         editor.focus();

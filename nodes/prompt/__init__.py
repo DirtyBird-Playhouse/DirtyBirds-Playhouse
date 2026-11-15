@@ -4,11 +4,17 @@ import logging
 
 from aiohttp import web
 from server import PromptServer
+from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 
 # The wildcard / dynamic-prompt engine lives in its own ComfyUI-free module so it
 # can be unit-tested standalone. load_wildcard_dict and process are re-exported
 # here for backwards compatibility with anything importing them from this module.
-from .utils.wildcard_engine import load_wildcard_dict, process, resolve
+from .utils.wildcard_engine import (
+    load_prompt_wildcard_dict,
+    load_wildcard_dict,
+    process,
+    resolve,
+)
 from .cycler import append_positive, cycle_text
 
 # Booru tag fetcher: a widget of this (Prompt Builder) node. Imported for the
@@ -50,7 +56,7 @@ async def get_wildcards(request):
     dict is built by walking the document top to bottom, so insertion order is
     already file order — it just has to survive to the browser.
     """
-    return web.json_response({"keys": list(load_wildcard_dict().keys())})
+    return web.json_response({"keys": list(load_prompt_wildcard_dict().keys())})
 
 
 @PromptServer.instance.routes.get("/dirtybirds/prompt-files")
@@ -90,6 +96,13 @@ async def get_prompt_file(request):
 
 class DirtyBirdsPrompt:
     """Builds base positive / negative prompts with built-in wildcard support."""
+
+    DESCRIPTION = (
+        "Build positive and negative prompts with seeded wildcards, weighted choices, "
+        "and roll-scoped variables. Use [[join:__category/one__|__category/two__]] "
+        "to join only nonempty results with commas, keeping individual categories "
+        "punctuation-free. See instructions.md for help and a Composition Full example."
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -132,26 +145,19 @@ class DirtyBirdsPrompt:
                 ),
             },
             "optional": {
-                # Concatenate additional prompt text after the node's own output.
-                "concat_positive": (
-                    "STRING",
-                    {"multiline": True, "default": "", "forceInput": True},
+                "cycler_overlay_chars": (
+                    "INT", {"default": 0, "min": 0, "max": 100000,
+                            "tooltip": "Keep the first N characters of each Cycler overlay label. 0 = unlimited. The full line is still used in the generation prompt.",
+                            "control_after_generate": False}
                 ),
-                "concat_negative": (
-                    "STRING",
-                    {"multiline": True, "default": "", "forceInput": True},
-                ),
+                "db_pipe": (PIPE_INPUT,),
             },
         }
 
-    # cycler_line is appended last so existing saved workflows keep their link
-    # indices. It expands in lockstep with positive — iteration i emits
-    # positive[i] and the cycler line that produced it — so wiring it straight
-    # to Sampler & Picker gives the text overlay the right caption per image,
-    # regardless of what sits between here and Generation Setup.
-    RETURN_TYPES = ("STRING", "STRING", "STRING")
-    RETURN_NAMES = ("positive", "negative", "cycler_line")
-    OUTPUT_IS_LIST = (True, False, True)
+    # Each pipe carries its own prompt and cycler line through Generation Setup.
+    RETURN_TYPES = (PIPE_TYPE,)
+    RETURN_NAMES = ("db_pipe",)
+    OUTPUT_IS_LIST = (True,)
     FUNCTION = "process"
     CATEGORY = "DirtyBirds"
 
@@ -184,6 +190,8 @@ class DirtyBirdsPrompt:
             seed,
             bool(step_enabled),
             wildcard_step,
+            kwargs.get("cycler_text", ""),
+            kwargs.get("cycler_overlay_chars", 0),
         )
 
     def process(
@@ -197,6 +205,8 @@ class DirtyBirdsPrompt:
         wildcard_step=0,
         concat_positive=None,
         concat_negative=None,
+        db_pipe=None,
+        cycler_overlay_chars=0,
         **_deprecated_inputs,
     ):
         if reroll_each_run:
@@ -218,7 +228,7 @@ class DirtyBirdsPrompt:
                 step = 0
         step_total = 0
 
-        wd = load_wildcard_dict()
+        wd = load_prompt_wildcard_dict()
         try:
             pos_out, picker = resolve(positive, seed, wd, step)
             neg_out = process(negative, (seed + 1) & 0xFFFFFFFFFFFFFFFF, wd, step)
@@ -238,7 +248,7 @@ class DirtyBirdsPrompt:
             neg_out = (neg_out + ", " + cn) if neg_out else cn
 
         cycle_items = cycle_text(cycler_text)
-        positives = [append_positive(pos_out, item) for item in cycle_items]
+        positives = [append_positive(pos_out, item, separator=" ") for item in cycle_items]
 
         # Log operational counts only — never the prompt text itself, which can
         # be sensitive and would otherwise land in the console/log files.
@@ -258,9 +268,20 @@ class DirtyBirdsPrompt:
             # Position + list length, so the UI can show "step 3 / 42" and say
             # when a full pass through the file is done.
             ui["db_step_used"] = [step, int(step_total)]
+        overlay_chars = max(0, int(cycler_overlay_chars or 0))
+        pipes = []
+        for positive_text, line in zip(positives, cycle_items):
+            pipe = dict(db_pipe or {})
+            settings = dict(pipe.get("loader_settings") or {})
+            settings.update(positive=positive_text, negative=neg_out)
+            pipe.update(
+                loader_settings=settings,
+                cycler_line=line[:overlay_chars] if overlay_chars else line,
+            )
+            pipes.append(pipe)
         return {
             "ui": ui,
-            "result": (positives, neg_out, cycle_items),
+            "result": (pipes,),
         }
 
 
@@ -269,4 +290,4 @@ class DirtyBirdsPrompt:
 # ---------------------------------------------------------------------------
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsPrompt": DirtyBirdsPrompt}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsPrompt": "🗨️ Prompt Builder"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsPrompt": "✍️ The Script"}

@@ -168,29 +168,14 @@ def test_lora_trigger_words_never_come_from_ss_output_name():
 # --------------------------------------------------------------------------- #
 # 4. Prompt Enhance talks to LM Studio only
 # --------------------------------------------------------------------------- #
-def test_prompt_enhance_has_no_backend_switch():
-    """KoboldCpp was removed: LM Studio is the only backend.
-
-    The node carried a `backend` widget and a two-button switcher whose second
-    option was never used. Removing it also removes the whole notion of a
-    per-backend endpoint/label, so nothing has to stay in step between the two
-    sides any more.
-    """
+def test_prompt_enhance_gateway_choices():
     backend = read_source(REPO_ROOT / "nodes" / "prompt_enhance" / "__init__.py")
     frontend = read_source(REPO_ROOT / "web" / "jsdirtybirds_prompt_enhance.js")
-    css = read_source(REPO_ROOT / "web" / "css" / "style.css")
-
-    for source in (backend, frontend, css):
-        assert "kobold" not in source.lower()
-    # No backend selector on either side.
-    assert '"backend"' not in backend
-    assert "BACKENDS" not in backend
-    assert "_resolve_backend" not in backend
-    assert "currentBackend" not in frontend
-    assert "db-enhance-backend-row" not in css
-    # The single endpoint survives, named once per side.
-    assert 'DEFAULT_ENDPOINT = "http://127.0.0.1:1234/v1"' in backend
-    assert "const LM_STUDIO" in frontend
+    for source in (backend, frontend):
+        assert '"http://127.0.0.1:8765/v1"' in source
+        assert '"http://localhost:1234/v1"' in source
+    assert 'gateway: selectedGateway()' in frontend
+    assert 'makeSelect()' in frontend
 
 
 # --------------------------------------------------------------------------- #

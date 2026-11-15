@@ -22,6 +22,7 @@ from server import PromptServer
 from .._compare import save_preview
 from .text_overlay import add_text_overlay, should_bypass_picker
 from .batch_collation import collate_spatial_batch
+from .cycler_comparison import lock_comparison_inputs
 from .pick_state import PickState as _PickState
 from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 from comfy.model_management import (
@@ -45,8 +46,7 @@ PICKER_PREVIEW_MAX_EDGE = 1024
 EVENT = "dirtybirds-sampler-pick"
 ROUTE = "/dirtybirds/sampler-pick"
 
-# On timeout we send NO images and stop the graph cleanly, rather than passing
-# an unreviewed batch downstream.
+# On timeout send no images, but keep prompt metadata flowing to the Archive.
 PICK_TIMEOUT = 30
 
 
@@ -126,10 +126,10 @@ class DirtyBirdsSampler:
                 "pipe": (PIPE_INPUT,),
                 "sampler_name": (comfy.samplers.KSampler.SAMPLERS,),
                 "scheduler": (comfy.samplers.KSampler.SCHEDULERS,),
-                "steps": ("INT", {"default": 20, "min": 1, "max": 10000}),
+                "steps": ("INT", {"default": 25, "min": 1, "max": 10000}),
                 "cfg": (
                     "FLOAT",
-                    {"default": 7.0, "min": 0.0, "max": 100.0, "step": 0.1},
+                    {"default": 3.5, "min": 0.0, "max": 100.0, "step": 0.1},
                 ),
                 # Noise placement, driven by the JS slider:
                 #   cpu  = stock-KSampler parity (CPU RNG)
@@ -144,23 +144,16 @@ class DirtyBirdsSampler:
                     {"default": PICK_TIMEOUT, "min": 5, "max": 600, "step": 5},
                 ),
             },
-            "optional": {
-                # Wire straight from Prompt Builder's cycler_line output. Optional
-                # so existing workflows still load; unwired simply means no
-                # caption, which is also what an empty cycler produces.
-                "cycler_line": ("STRING", {"default": "", "forceInput": True}),
-            },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    RETURN_TYPES = (PIPE_TYPE, "LATENT", "IMAGE")
-    RETURN_NAMES = ("pipe", "latent", "image")
+    RETURN_TYPES = (PIPE_TYPE, "IMAGE")
+    RETURN_NAMES = ("pipe", "image")
     FUNCTION = "sample"
     CATEGORY = "DirtyBirds"
     OUTPUT_NODE = True
 
-    # A wired Cycler line makes Prompt Builder OUTPUT_IS_LIST outputs
-    # (positive / cycler_line, see nodes/prompt/__init__.py) real Python
+    # Prompt Builder emits one pipe per cycler line as real Python
     # lists, which ComfyUI expands by mapping every downstream node over the
     # list one item at a time. Without this flag this node would be mapped
     # too: sample() would run once per cycler line, each call opening its own
@@ -208,7 +201,11 @@ class DirtyBirdsSampler:
         # "denoise" key at all. A default only fires on a missing key, so
         # int(None) would raise the moment a foreign PIPE_LINE arrived.
         seed = int(pipe.get("seed") or 0)
-        denoise = float(pipe.get("denoise") or 1.0)
+        # Only a missing/None value needs the compatibility default.  Zero is
+        # a valid Image-to-Image strength and must not be treated as false and
+        # silently promoted to a full-strength (1.0) redraw.
+        raw_denoise = pipe.get("denoise")
+        denoise = 1.0 if raw_denoise is None else float(raw_denoise)
 
         latent_image = latent["samples"]
         latent_image = comfy.sample.fix_empty_latent_channels(model, latent_image)
@@ -286,14 +283,12 @@ class DirtyBirdsSampler:
         batch_mode=False,
         overlay_enabled=False,
         pick_timeout=PICK_TIMEOUT,
-        cycler_line="",
         unique_id=None,
     ):
         # INPUT_IS_LIST: every argument arrives as a list. `pipe` carries one
         # entry per upstream Cycler line (each produced by its own Loader /
         # Prompt run, expanded before this node because that node lacks
-        # INPUT_IS_LIST); an unwired `cycler_line` arrives as its bare ""
-        # Python default rather than a list, since it is never linked at all.
+        # INPUT_IS_LIST). Each pipe carries its matching cycler line.
         # Widgets are always plain single-item lists.
         sampler_name = self._first(sampler_name)
         scheduler = self._first(scheduler)
@@ -306,10 +301,9 @@ class DirtyBirdsSampler:
         unique_id = self._first(unique_id)
 
         pipes = pipe if isinstance(pipe, list) else [pipe]
-        if isinstance(cycler_line, list) and cycler_line:
-            cycler_lines = cycler_line
-        else:
-            cycler_lines = [cycler_line] * len(pipes)
+        cycler_lines = [item.get("cycler_line", "") for item in pipes]
+
+        pipes = lock_comparison_inputs(pipes, cycler_lines)
 
         # Sample and decode every pipe (one per cycler line, or just the one
         # pipe when no cycler is wired), then batch everything together so
@@ -333,8 +327,8 @@ class DirtyBirdsSampler:
             latent_parts.append(samples)
             image_parts.append(image)
 
-        # Random resolution is resolved independently for each Cycler entry.
-        # Preserve every result without distortion by placing unlike sizes on
+        # Cycler comparisons share the first entry's seed and starting latent.
+        # Preserve other variable-size input lists without distortion on
         # the smallest common canvas before making the picker batch.
         samples = collate_spatial_batch(latent_parts, layout="BCHW")
         image = collate_spatial_batch(image_parts, layout="BHWC")
@@ -348,8 +342,7 @@ class DirtyBirdsSampler:
         # resolution meant the browser decoded eight-plus full-size bitmaps in
         # one go the moment the modal opened -- images appear, then the tab
         # locks up. Nothing downstream reads these; they are URLs for the grid
-        # and for the node's own strip (ui.db_images), both of which are
-        # thumbnails.
+        # only. Completed images continue downstream through the pipe.
         previews = save_preview(image, max_edge=PICKER_PREVIEW_MAX_EDGE)
         if not previews:
             raise RuntimeError(
@@ -382,10 +375,11 @@ class DirtyBirdsSampler:
             latent_out["samples"] = samples
             pipe = dict(base_pipe)
             pipe["images"] = image
+            pipe["samples"] = latent_out
             pipe["db_sampler_settings"] = sampler_settings
             return {
-                "ui": {"db_images": previews},
-                "result": (pipe, latent_out, image),
+                "ui": {"db_sampler_done": [True]},
+                "result": (pipe, image),
             }
 
         # Push the batch to the node and BLOCK until the user picks inline.
@@ -394,7 +388,11 @@ class DirtyBirdsSampler:
         token = str(uuid.uuid4())
         selection = _wait_for_pick(
             token,
-            {"images": previews, "count": batch, "node_id": str(unique_id)},
+            {"images": previews, "count": batch, "node_id": str(unique_id),
+             "db_prompts_md": [
+                 str((base_pipe.get("loader_settings") or {}).get("positive", "") or ""),
+                 str((base_pipe.get("loader_settings") or {}).get("negative", "") or ""),
+             ]},
             max(5, int(pick_timeout)),
         )
         if selection is None:  # timed out -> send no images
@@ -406,22 +404,29 @@ class DirtyBirdsSampler:
             i for i in selection if 0 <= i < batch and not (i in seen or seen.add(i))
         ]
         if not selection:
-            # Nothing kept (timeout or empty pick) -> stop the graph cleanly
-            # rather than passing junk on.
-            raise InterruptProcessingException()
+            # Preserve the prompt without forwarding an unselected image (or
+            # an input image inherited from an image-to-image workflow).
+            pipe = dict(base_pipe)
+            pipe.pop("images", None)
+            pipe.pop("samples", None)
+            pipe["db_sampler_settings"] = sampler_settings
+            return {
+                "ui": {"db_sampler_done": [True]},
+                "result": (pipe, None),
+            }
 
         # Filter image + matching latents to the picks (kept aligned).
         image = torch.stack([image[i] for i in selection])
         latent_out["samples"] = torch.stack([samples[i] for i in selection])
         latent_out.pop("batch_index", None)
-        picked_previews = [previews[i] for i in selection]
 
         pipe = dict(base_pipe)
         pipe["images"] = image
+        pipe["samples"] = latent_out
         pipe["db_sampler_settings"] = sampler_settings
         return {
-            "ui": {"db_images": picked_previews},
-            "result": (pipe, latent_out, image),
+            "ui": {"db_sampler_done": [True]},
+            "result": (pipe, image),
         }
 
 NODE_CLASS_MAPPINGS = {
@@ -429,5 +434,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "DirtyBirdsSampler": "🎬 Sampler & Picker",
+    "DirtyBirdsSampler": "🎞️ The Audition",
 }

@@ -21,12 +21,170 @@ export function viewURL(image) {
   return api?.apiURL ? api.apiURL(path) : path;
 }
 
+// Same behavior as ComfyUI's native Open Image action. Never load full-sized
+// images into the node canvas just to provide a double-click target.
+export function openDefaultImage(info) {
+  if (!info?.filename) return false;
+  return !!window.open(viewURL(info), "_blank", "noopener,noreferrer");
+}
+
 // ── Node theme ────────────────────────────────────────────────────────────────
 // Title-bar color for every DirtyBirds node (node.color). Deep blue to match
 // the in-node accent (#5aadff) used by section headers and active controls.
 export const DB_COLOR = "#15324a";
 export const DB_BGCOLOR = "#131313";
 export const DIRTYBIRDS_NODE_WIDTH = 360;
+
+// Migrate serialized workflow data before LiteGraph registers its connections.
+// Removing node slots later can leave a saved link pointing past RETURN_TYPES.
+export function migratePipeWorkflow(workflow) {
+  const retired = {
+    DirtyBirdsLoadImage: [[], ["image", "mask", "caption", "all_captions"]],
+    DirtyBirdsPrompt: [["concat_positive", "concat_negative"], ["positive", "negative", "cycler_text", "cycler_line"]],
+    DirtyBirdsLoader: [["positive", "negative", "image", "lora_stack"], []],
+    DirtyBirdsSampler: [["cycler_line"], ["latent"]],
+    DirtyBirdsFinish: [["image"], ["image"]],
+    DirtyBirdsSavePrompt: [["images", "positive", "negative"], []],
+    DirtyBirdsInpaint: [["image", "mask"], ["image", "latent"]],
+  };
+  const seen = new Set();
+  function migrate(graph) {
+    if (!graph || seen.has(graph)) return;
+    seen.add(graph);
+    const mappings = new Map();
+    for (const node of graph.nodes || []) {
+      const removal = retired[node.type];
+      if (!removal) continue;
+      const maps = [];
+      for (const [index, key] of ["inputs", "outputs"].entries()) {
+        const map = new Map();
+        const kept = [];
+        node[key] = (node[key] || []).filter((slot, oldIndex) => {
+          if (removal[index].includes(slot.name)) return false;
+          if (key === "outputs" && ["db_pipe", "pipe"].includes(slot.name)) {
+            const existing = kept.findIndex((entry) => entry.name === slot.name);
+            if (existing >= 0) {
+              const first = kept[existing];
+              first.links = [...new Set([...(first.links || []), ...(slot.links || [])])];
+              map.set(oldIndex, existing);
+              return false;
+            }
+          }
+          map.set(oldIndex, kept.length);
+          kept.push(slot);
+          return true;
+        });
+        maps.push(map);
+      }
+      mappings.set(String(node.id), { node, maps });
+    }
+    const dropped = new Set();
+    if (Array.isArray(graph.links)) {
+      graph.links = graph.links.filter((link) => {
+        const tuple = Array.isArray(link);
+        const id = tuple ? link[0] : link.id;
+        const type = tuple ? link[5] : link.type;
+        const isPipe = String(type || "").split(",").some((part) =>
+          ["PIPE_LINE", "DIRTYBIRDS_PIPE"].includes(part));
+        for (const [direction, idKey, slotKey, idPos, slotPos] of [
+          [1, "origin_id", "origin_slot", 1, 2],
+          [0, "target_id", "target_slot", 3, 4],
+        ]) {
+          const owner = mappings.get(String(tuple ? link[idPos] : link[idKey]));
+          if (!owner) continue;
+          const oldIndex = tuple ? link[slotPos] : link[slotKey];
+          const slots = owner.node[direction ? "outputs" : "inputs"];
+          let newIndex = owner.maps[direction].get(oldIndex);
+          // Recover a workflow saved after sockets were removed but before its
+          // link records were reindexed. Only actual pipe links can be repaired.
+          if (isPipe) {
+            const pipeIndex = slots.findIndex((slot) => ["db_pipe", "pipe"].includes(slot.name));
+            if (pipeIndex >= 0) newIndex = pipeIndex;
+          }
+          if (newIndex !== undefined && !isPipe && type && type !== "*" &&
+              ["db_pipe", "pipe"].includes(slots[newIndex]?.name)) {
+            dropped.add(String(id));
+            return false;
+          }
+          if (newIndex === undefined) {
+            dropped.add(String(id));
+            return false;
+          }
+          if (tuple) link[slotPos] = newIndex;
+          else link[slotKey] = newIndex;
+        }
+        return true;
+      });
+    }
+    for (const node of graph.nodes || []) {
+      for (const slot of node.inputs || []) {
+        if (dropped.has(String(slot.link))) slot.link = null;
+      }
+      for (const slot of node.outputs || []) {
+        if (slot.links) slot.links = slot.links.filter((id) => !dropped.has(String(id)));
+      }
+    }
+
+    // A pre-pipe workflow could have The Script's prompt outputs connected to
+    // both Production Setup and The Audition.  The pipe migration collapsed
+    // those prompt outputs into one type-compatible db_pipe, leaving an old
+    // Script -> Audition link alive even though only Production Setup creates
+    // model/conditioning/latent data.  Preserve the user's graph by routing
+    // that one legacy link through its already-connected Production Setup.
+    const byId = new Map((graph.nodes || []).map((node) => [String(node.id), node]));
+    const linkParts = (link) => Array.isArray(link)
+      ? { id: link[0], originId: link[1], originSlot: link[2], targetId: link[3], targetSlot: link[4] }
+      : { id: link.id, originId: link.origin_id, originSlot: link.origin_slot, targetId: link.target_id, targetSlot: link.target_slot };
+    const writeOrigin = (link, id, slot) => {
+      if (Array.isArray(link)) {
+        link[1] = id;
+        link[2] = slot;
+      } else {
+        link.origin_id = id;
+        link.origin_slot = slot;
+      }
+    };
+    for (const link of graph.links || []) {
+      const parts = linkParts(link);
+      const source = byId.get(String(parts.originId));
+      const sampler = byId.get(String(parts.targetId));
+      if (source?.type !== "DirtyBirdsPrompt" || sampler?.type !== "DirtyBirdsSampler") continue;
+      const setupConnection = (graph.links || []).map((candidate) => {
+        const candidateParts = linkParts(candidate);
+        const node = byId.get(String(candidateParts.targetId));
+        const input = node?.inputs?.find((slot) => slot.name === "db_pipe");
+        return { candidate, candidateParts, node, input };
+      }).find(({ candidateParts, node, input }) =>
+        node?.type === "DirtyBirdsLoader" &&
+        candidateParts.originId === parts.originId &&
+        String(input?.link) === String(candidateParts.id)
+      );
+      if (!setupConnection) continue;
+      const { candidate: setupLink, node: setup } = setupConnection;
+      const setupOutputSlot = (setup.outputs || []).findIndex((slot) => slot.name === "db_pipe");
+      if (!setupLink || setupOutputSlot < 0) continue;
+      const oldOutput = source.outputs?.[parts.originSlot];
+      oldOutput.links = (oldOutput.links || []).filter((id) => String(id) !== String(parts.id));
+      const setupOutput = setup.outputs[setupOutputSlot];
+      setupOutput.links = [...new Set([...(setupOutput.links || []), parts.id])];
+      writeOrigin(link, setup.id, setupOutputSlot);
+    }
+    for (const subgraph of graph.definitions?.subgraphs || []) migrate(subgraph);
+  }
+  migrate(workflow);
+}
+
+// Normalize saved slots BEFORE ComfyUI merges outputs by position. A late
+// onConfigure cleanup cannot distinguish an old output already renamed db_pipe.
+export function installPipeSocketMigration(nodeType) {
+  const configure = nodeType.prototype.configure;
+  nodeType.prototype.configure = function (data, ...args) {
+    if (!data || typeof data !== "object") return configure?.call(this, data, ...args);
+    const prepared = { ...data, type: data.type || this.comfyClass || this.type };
+    migratePipeWorkflow({ nodes: [prepared] });
+    return configure?.call(this, prepared, ...args);
+  };
+}
 
 // ── Stylesheet (idempotent) ───────────────────────────────────────────────────
 export function ensureStylesheet() {
@@ -312,6 +470,15 @@ export function makeSlider(label, min, max, step, getVal, setVal, fmt) {
   const fmtFn = fmt || ((v) => String(v));
   function paint() {
     const v = Number(getVal());
+    // A custom control must never invent a numeric value while ComfyUI is
+    // still creating or restoring its backing widget. Show an unavailable
+    // state until the caller can supply the real value instead.
+    if (!Number.isFinite(v)) {
+      slider.disabled = true;
+      valEl.textContent = "—";
+      return;
+    }
+    slider.disabled = false;
     slider.value = String(v);
     valEl.textContent = fmtFn(v);
   }
@@ -610,63 +777,183 @@ export function setWidgetHeight(widget, height) {
 }
 
 // ── Before/After compare view ────────────────────────────────────────────────
-// Lifted intact from the retired 💄 Fixer node (git HEAD:web/jsdirtybirds_fixer.js),
-// which is where this interaction was proven. It is a CLICK-TO-FLIP compare, not
-// a split-screen or a drag slider: the two images are stacked in the same box and
-// clicking hides/shows the top one, so both are seen at full size in the same
-// place. A split view halves each image and makes small differences — which is
-// all a face restore or a sharpen produces — impossible to judge.
-//
-// Lives here rather than in the node module because it is a form control, and
-// this pack's rule is that node modules supply content and behaviour only.
-//
-// Returns { el, setPair, setCaption }.
-export function makeCompareView(height = 190) {
+// Shared draggable before/after preview. Node modules supply images and captions.
+export function makeImageWipe(originalSrc, savedSrc) {
   const el = document.createElement("div");
-  el.className = "db-compare";
-  el.title = "Click to compare";
+  el.className = "db-image-wipe";
+  const original = document.createElement("img");
+  if (originalSrc) original.src = originalSrc;
+  original.alt = "Original before Finish";
+  const saved = document.createElement("img");
+  if (savedSrc) saved.src = savedSrc;
+  saved.alt = "After Finish";
+  const divider = document.createElement("div");
+  divider.className = "db-image-wipe-divider";
+  const labels = document.createElement("div");
+  labels.className = "db-image-wipe-labels";
+  const left = document.createElement("span");
+  left.textContent = "Before";
+  const right = document.createElement("span");
+  right.textContent = "After";
+  labels.append(left, right);
+  const slider = makeInput();
+  slider.type = "range";
+  slider.min = "0";
+  slider.max = "100";
+  slider.value = "50";
+  slider.className = "db-image-wipe-slider";
+  slider.setAttribute("aria-label", "Before and after image comparison");
+  let zoom = 1, panX = 0, panY = 0, drag = null;
+  const dimensions = () => {
+    const rect = el.getBoundingClientRect();
+    return { rect, width: el.clientWidth || rect.width, height: el.clientHeight || rect.height };
+  };
+  const paint = () => {
+    const value = Math.max(0, Math.min(100, Number(slider.value) || 0));
+    const width = zoom === 1 ? 1 : dimensions().width;
+    const boundary = zoom === 1 ? value : Math.max(0, Math.min(100,
+      (width * value / 100 - panX) / (width * zoom) * 100));
+    saved.style.clipPath = `inset(0 0 0 ${boundary}%)`;
+    for (const image of [original, saved]) {
+      image.style.transformOrigin = "0 0";
+      image.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+    }
+    divider.style.left = `${value}%`;
+    slider.setAttribute("aria-valuetext", `${value}% original`);
+  };
+  const resetView = () => { zoom = 1; panX = panY = 0; paint(); };
+  el.addEventListener("wheel", (event) => {
+    if (!saved.src) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const { rect, width, height } = dimensions();
+    if (!width || !height || !rect.width || !rect.height) return;
+    const x = (event.clientX - rect.left) * width / rect.width;
+    const y = (event.clientY - rect.top) * height / rect.height;
+    const next = Math.max(1, Math.min(16, zoom * Math.exp(-event.deltaY * 0.002)));
+    panX = Math.max(width * (1 - next), Math.min(0, x - (x - panX) * next / zoom));
+    panY = Math.max(height * (1 - next), Math.min(0, y - (y - panY) * next / zoom));
+    zoom = next;
+    paint();
+  }, { passive: false });
+  el.addEventListener("pointerdown", (event) => {
+    if (zoom === 1 || !(event.shiftKey || event.button === 1)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    drag = { x: event.clientX, y: event.clientY, panX, panY };
+    el.setPointerCapture?.(event.pointerId);
+  }, true);
+  el.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const { rect, width, height } = dimensions();
+    panX = Math.max(width * (1 - zoom), Math.min(0, drag.panX + (event.clientX - drag.x) * width / rect.width));
+    panY = Math.max(height * (1 - zoom), Math.min(0, drag.panY + (event.clientY - drag.y) * height / rect.height));
+    paint();
+  }, true);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    el.addEventListener(type, () => { drag = null; }, true);
+  }
+  slider.addEventListener("keydown", (event) => {
+    if (event.key === "0") { event.preventDefault(); resetView(); }
+  });
+  slider.addEventListener("input", paint);
+  for (const event of ["pointerdown", "pointermove", "pointerup", "keydown"]) {
+    slider.addEventListener(event, (e) => e.stopPropagation());
+  }
+  el.append(original, saved, divider, labels, slider);
+  paint();
+  return { el, saved, original, slider, resetView };
+}
+
+export function makeCompareView(height = 190) {
+  const wipe = makeImageWipe("", "");
+  const { el, original: before, saved: after, slider } = wipe;
+  el.className += " db-compare";
+  el.title = "Drag to compare Before and After; arrow keys adjust the divider";
   el.style.height = `${height}px`;
-
-  const before = document.createElement("img");
-  const after = document.createElement("img");
-  before.className = after.className = "db-compare-img";
-
   const caption = document.createElement("div");
   caption.className = "db-compare-caption";
-  const state = document.createElement("div");
-  state.className = "db-compare-state";
-
-  // Opens on "After" so the result is what you see first; the click reveals
-  // what it was before.
-  let showAfter = true;
-  const paint = () => {
-    // Both images are hidden/shown, never just the top one. Leaving `before`
-    // permanently displayed underneath keeps its decoded bitmap alive for the
-    // life of the node, which after an upscale is the larger half of the cost.
-    after.style.display = showAfter ? "block" : "none";
-    before.style.display = showAfter ? "none" : "block";
-    state.textContent = showAfter ? "After" : "Before";
+  const navigation = document.createElement("div");
+  navigation.className = "db-compare-navigation";
+  navigation.style.display = "none";
+  const previous = makeButton();
+  previous.textContent = "Previous";
+  const position = document.createElement("span");
+  position.setAttribute("aria-live", "polite");
+  const next = makeButton();
+  next.textContent = "Next";
+  navigation.append(previous, position, next);
+  el.append(navigation, caption);
+  let beforeBatch = [], afterBatch = [], batchCaption = "", index = 0;
+  let openFullSize = null;
+  let openedBySecondClick = false;
+  const openSelectedImage = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (afterBatch.length) openFullSize?.(index);
   };
-  el.addEventListener("click", () => {
-    showAfter = !showAfter;
-    paint();
+  // The native range input covers the image. Handle its actual click target
+  // rather than relying on a double-click bubbling out of that native control.
+  slider.addEventListener("click", (event) => {
+    event.stopPropagation();
+    openedBySecondClick = event.detail === 2;
+    if (openedBySecondClick) openSelectedImage(event);
   });
-
-  el.append(before, after, caption, state);
-  paint();
-
-  return {
+  slider.addEventListener("dblclick", (event) => {
+    if (!openedBySecondClick) openSelectedImage(event);
+    else {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    openedBySecondClick = false;
+  });
+  el.addEventListener("dblclick", openSelectedImage);
+  const paintBatch = () => {
+    const beforeSrc = beforeBatch.length === 1 ? beforeBatch[0] : beforeBatch[index];
+    view.setPair(beforeSrc || "", afterBatch[index] || "");
+    view.setCaption(afterBatch.length ? batchCaption : "Run to preview");
+    position.textContent = `${index + 1} / ${afterBatch.length}`;
+    previous.disabled = index === 0;
+    next.disabled = index >= afterBatch.length - 1;
+    navigation.style.display = afterBatch.length > 1 ? "flex" : "none";
+  };
+  previous.addEventListener("click", () => { if (index > 0) { index--; paintBatch(); } });
+  next.addEventListener("click", () => { if (index < afterBatch.length - 1) { index++; paintBatch(); } });
+  for (const event of ["pointerdown", "pointermove", "pointerup", "click", "dblclick", "keydown"]) {
+    navigation.addEventListener(event, (e) => e.stopPropagation());
+  }
+  const view = {
     el,
     setPair(beforeSrc, afterSrc) {
-      before.src = beforeSrc || "";
-      after.src = afterSrc || "";
-      showAfter = true;
-      paint();
+      const hasPair = Boolean(beforeSrc && afterSrc);
+      for (const [img, src] of [[before, beforeSrc], [after, afterSrc]]) {
+        if (src) img.src = src;
+        else img.removeAttribute("src");
+        img.style.display = hasPair ? "block" : "none";
+      }
+      slider.disabled = !hasPair;
+      el.classList.toggle("db-image-wipe-empty", !hasPair);
+      slider.value = "50";
+      wipe.resetView();
+      slider.dispatchEvent(new Event("input"));
     },
     setCaption(text) {
       caption.textContent = text || "";
     },
+    setBatch(befores = [], afters = [], text = "", onOpen = null) {
+      beforeBatch = [...befores];
+      afterBatch = [...afters];
+      batchCaption = text;
+      openFullSize = onOpen;
+      openedBySecondClick = false;
+      el.title = "Drag to compare. Scroll to zoom; Shift-drag or middle-drag to pan; press 0 to reset. Double-click opens the finished image.";
+      index = 0;
+      paintBatch();
+    },
   };
+  return view;
 }
 
 // Keys in the node's `ui` payload. Mirrors nodes/_compare.py — change both.
@@ -689,7 +976,19 @@ const COMPARE_GRID_H = 162;
 // empty black box.
 //
 // Call once from onNodeCreated; pair it with installCompareExecuted below.
-export function installComparePreview(node, prefix) {
+export function installComparePreview(node, prefix, host = null, height = COMPARE_IMG_H) {
+  if (host) {
+    const header = makeSectionLabel("Preview");
+    const compare = makeCompareView(height);
+    host.append(header, compare.el);
+    node._dbComparePreview = (before = [], after = [], caption = "", fullSize = []) => {
+      compare.setBatch(before.map(viewURL), after.map(viewURL), caption,
+        (index) => openDefaultImage(fullSize[index]));
+      node.setDirtyCanvas?.(true, true);
+    };
+    node._dbComparePreview();
+    return [header, compare.el];
+  }
   const header = addTitle(
     node,
     `${prefix}_preview_h`,
@@ -753,6 +1052,7 @@ export function installCompareExecuted(nodeType) {
       message?.[COMPARE_KEYS.before],
       message?.[COMPARE_KEYS.after],
       message?.[COMPARE_KEYS.caption]?.[0],
+      message?.db_compare_full,
     );
   };
 }

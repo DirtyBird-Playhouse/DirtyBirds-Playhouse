@@ -17,12 +17,17 @@ from server import PromptServer
 from aiohttp import web
 
 from ..utils.paths import pack_root, user_files_dir
+from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 from .._openai_compat import clean_completion, list_models, resolve_first_model
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ENDPOINT = "http://localhost:1234/v1"
 BACKEND_LABEL = "LM Studio"
+GATEWAYS = {
+    "LM Studio": DEFAULT_ENDPOINT,
+    "DirtyBirds Local LM": "http://127.0.0.1:8765/v1",
+}
 
 
 DEFAULT_SYSTEM = (
@@ -33,7 +38,7 @@ DEFAULT_SYSTEM = (
 
 NODE_ROOT = pack_root()
 USER_FILES_DIR = user_files_dir()
-LM_STUDIO_DIR = os.path.join(USER_FILES_DIR, "LM Studio")
+PROMPT_ENHANCE_DIR = os.path.join(USER_FILES_DIR, "Prompt Enhance")
 
 
 def _parse_prompt_file(path, name_fallback):
@@ -52,16 +57,16 @@ def _parse_prompt_file(path, name_fallback):
             continue
         body.append(ln)
     system = "\n".join(body).strip()
-    rel = os.path.relpath(path, LM_STUDIO_DIR).replace("\\", "/")
+    rel = os.path.relpath(path, PROMPT_ENHANCE_DIR).replace("\\", "/")
     return {"name": name, "file": rel, "system": system}
 
 
-def _load_lm_studio_prompts(include_system=False):
-    """Read *.md/*.txt system prompts from user-files/LM Studio."""
+def _load_prompt_enhance_prompts(include_system=False):
+    """Read *.md/*.txt system prompts from user-files/Prompt Enhance."""
     prompts = []
     try:
-        if os.path.isdir(LM_STUDIO_DIR):
-            for root, _, files in os.walk(LM_STUDIO_DIR):
+        if os.path.isdir(PROMPT_ENHANCE_DIR):
+            for root, _, files in os.walk(PROMPT_ENHANCE_DIR):
                 for fn in sorted(files):
                     if not fn.lower().endswith((".md", ".txt")):
                         continue
@@ -74,20 +79,29 @@ def _load_lm_studio_prompts(include_system=False):
                         p = {k: v for k, v in p.items() if k != "system"}
                     prompts.append(p)
     except Exception as e:
-        logger.warning("[DirtyBirds] LM Studio prompt scan failed: %s", e)
+        logger.warning("[DirtyBirds] Prompt Enhance prompt scan failed: %s", e)
     prompts.sort(key=lambda p: (p["name"].lower(), p["file"].lower()))
     return prompts
 
 
+def _prompt_options(include_system=False):
+    """The explicit coded default followed by user-authored prompt files."""
+    default = {"name": "Default", "file": "", "system": DEFAULT_SYSTEM}
+    prompts = [default, *_load_prompt_enhance_prompts(include_system=True)]
+    if not include_system:
+        prompts = [{k: v for k, v in p.items() if k != "system"} for p in prompts]
+    return prompts
+
+
 def _load_system_prompt(prompt_file=""):
-    prompts = _load_lm_studio_prompts(include_system=True)
+    prompts = _prompt_options(include_system=True)
     wanted = (prompt_file or "").strip().replace("\\", "/")
+    if not wanted:
+        return DEFAULT_SYSTEM, ""
     if wanted:
         for p in prompts:
             if p["file"] == wanted or p["name"] == wanted:
                 return p["system"] or DEFAULT_SYSTEM, p["file"]
-    if prompts:
-        return prompts[0]["system"] or DEFAULT_SYSTEM, prompts[0]["file"]
     return DEFAULT_SYSTEM, ""
 
 
@@ -95,7 +109,7 @@ def _resolve_lmstudio_model(endpoint):
     return resolve_first_model(
         endpoint,
         default_endpoint=DEFAULT_ENDPOINT,
-        empty_message="LM Studio is running, but no served model was found",
+        empty_message="The selected gateway has no served model",
     )
 
 
@@ -125,7 +139,7 @@ def _split_pos_neg(completion):
     return (text.strip(), "")
 
 
-def _chat_completion(endpoint, payload, timeout=120):
+def _chat_completion(endpoint, payload, timeout=300):
     url = endpoint.rstrip("/") + "/chat/completions"
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -165,8 +179,8 @@ _clean_completion = clean_completion
 class DirtyBirdsPromptEnhance:
     """Text-in → text-out LLM prompt enhancer.
 
-    Reads the STRING wired into ``text_in``, enhances it via LM Studio, and
-    returns the enhanced text on the ``text`` output. Also shows the response in
+    Reads ``text_in`` or the positive prompt carried by ``db_pipe`` and
+    returns enhanced text plus an updated pipe. Also shows the response in
     the node UI."""
 
     @classmethod
@@ -185,13 +199,16 @@ class DirtyBirdsPromptEnhance:
                     "FLOAT",
                     {"default": 0.7, "min": 0.0, "max": 2.0, "step": 0.05},
                 ),
-                "max_tokens": (
-                    "INT",
-                    {"default": 1024, "min": 16, "max": 8192, "step": 16},
-                ),
                 "prompt_file": ("STRING", {"default": ""}),
+                "model": ("STRING", {"default": ""}),
+                # A selectable host must be a required widget. Optional combo
+                # inputs are not populated for older workflow records, so
+                # ComfyUI rejects the node before its disabled passthrough can
+                # run.
+                "gateway": (list(GATEWAYS), {"default": BACKEND_LABEL}),
             },
             "optional": {
+                "db_pipe": (PIPE_INPUT,),
                 "text_in": (
                     "STRING",
                     {"multiline": True, "default": "", "forceInput": True},
@@ -199,8 +216,8 @@ class DirtyBirdsPromptEnhance:
             },
         }
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("text",)
+    RETURN_TYPES = ("STRING", PIPE_TYPE)
+    RETURN_NAMES = ("text", "db_pipe")
     FUNCTION = "generate"
     CATEGORY = "DirtyBirds"
     OUTPUT_NODE = True
@@ -211,10 +228,13 @@ class DirtyBirdsPromptEnhance:
         enabled=True,
         instruction="",
         temperature=0.7,
-        max_tokens=1024,
         prompt_file="",
+        model="",
         text_in="",
+        gateway=BACKEND_LABEL,
+        db_pipe=None,
     ):
+        text_in = text_in or ((db_pipe or {}).get("loader_settings") or {}).get("positive", "")
         if not enabled:
             return (enabled, instruction, text_in)
         system, resolved_file = _load_system_prompt(prompt_file)
@@ -222,8 +242,9 @@ class DirtyBirdsPromptEnhance:
             enabled,
             instruction,
             temperature,
-            max_tokens,
             resolved_file,
+            gateway,
+            model,
             system,
             text_in,
         )
@@ -233,10 +254,22 @@ class DirtyBirdsPromptEnhance:
         enabled=True,
         instruction="",
         temperature=0.7,
-        max_tokens=1024,
         prompt_file="",
+        model="",
         text_in="",
+        gateway=BACKEND_LABEL,
+        db_pipe=None,
     ):
+        text_in = text_in or ((db_pipe or {}).get("loader_settings") or {}).get("positive", "")
+        def outputs(text, negative=None):
+            pipe = dict(db_pipe or {})
+            settings = dict(pipe.get("loader_settings") or {})
+            settings["positive"] = text
+            if negative:
+                settings["negative"] = negative
+            pipe["loader_settings"] = settings
+            return (text, pipe)
+
         if not enabled:
             # Passthrough: hand the incoming text straight to the output.
             source = (text_in or instruction or "").strip()
@@ -245,12 +278,13 @@ class DirtyBirdsPromptEnhance:
                     "db_prompt_enhance_response": [source, ""],
                     "db_prompt_enhance_status": ["Prompt Enhance: off"],
                 },
-                "result": (source,),
+                "result": outputs(source),
             }
 
-        endpoint, label = DEFAULT_ENDPOINT, BACKEND_LABEL
+        label = gateway if gateway in GATEWAYS else BACKEND_LABEL
+        endpoint = GATEWAYS[label]
         try:
-            model = _resolve_lmstudio_model(endpoint)
+            model = (model or "").strip() or _resolve_lmstudio_model(endpoint)
         except Exception as e:
             logger.warning(
                 "[DirtyBirds] Prompt Enhance model resolve failed (%s): %s", endpoint, e
@@ -262,7 +296,7 @@ class DirtyBirdsPromptEnhance:
                     "db_prompt_enhance_response": [msg, ""],
                     "db_prompt_enhance_status": ["Prompt Enhance: error"],
                 },
-                "result": ((text_in or "").strip(),),
+                "result": outputs((text_in or "").strip()),
             }
 
         system, resolved_file = _load_system_prompt(prompt_file)
@@ -273,11 +307,11 @@ class DirtyBirdsPromptEnhance:
         if source:
             user_text = (
                 f"{instruction}\n\nCurrent prompt to enhance:\n{source}"
-                if instruction
+                if instruction and instruction != system
                 else source
             )
         else:
-            user_text = instruction
+            user_text = "" if instruction == system else instruction
 
         logger.info(
             "[DirtyBirds] Prompt Enhance request (%s): instruction=%r source=%r",
@@ -293,21 +327,34 @@ class DirtyBirdsPromptEnhance:
             "model": model,
             "messages": messages,
             "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
             "stream": False,
         }
+        # Qwen hybrid-reasoning models behind DirtyBirds Local LM otherwise
+        # stream their private reasoning into the visible response. llama.cpp
+        # recognizes both fields; the template argument covers older builds.
+        if label == "DirtyBirds Local LM":
+            payload["reasoning_effort"] = "none"
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         try:
             resp = _chat_completion(endpoint, payload)
         except Exception as e:
             logger.warning("[DirtyBirds] Prompt Enhance request failed (%s): %s", endpoint, e)
-            msg = f"[Prompt Enhance error: {e} — is {label}'s server running at {endpoint}?]"
+            detail = str(e)
+            if "llama-server exited during load" in detail.lower():
+                msg = (
+                    f"[Prompt Enhance error: {label} received the request, but its "
+                    f"model process exited while loading '{model}'. Check this model "
+                    f"in {label}'s model check before retrying. Details: {detail}]"
+                )
+            else:
+                msg = f"[Prompt Enhance error: {e} — check {label} at {endpoint}.]"
             return {
                 "ui": {
                     "db_prompt_enhance_response": [msg, ""],
                     "db_prompt_enhance_status": ["Prompt Enhance: error"],
                 },
-                "result": (source,),
+                "result": outputs(source),
             }
 
         text = _clean_completion(resp["content"])
@@ -317,20 +364,20 @@ class DirtyBirdsPromptEnhance:
             # to fix it rather than silently emitting nothing.
             if resp["reasoning"] and resp["finish_reason"] == "length":
                 logger.warning(
-                    "[DirtyBirds] Prompt Enhance: model used all %s tokens reasoning, no answer.",
-                    max_tokens,
+                    "[DirtyBirds] Prompt Enhance: model used the host completion budget reasoning, no answer."
                 )
                 msg = (
                     f"[Prompt Enhance error: '{model}' is a reasoning model and used all "
-                    f"{max_tokens} tokens thinking before answering. Raise max_tokens "
-                    f"(~2000+) or pick a non-reasoning model for prompt writing.]"
+                    "of the host's completion budget thinking before answering. Increase "
+                    "the limit in the model host, disable reasoning, or pick a non-reasoning "
+                    "model for prompt writing.]"
                 )
                 return {
                     "ui": {
                         "db_prompt_enhance_response": [msg, ""],
                         "db_prompt_enhance_status": ["Prompt Enhance: error"],
                     },
-                    "result": (source,),
+                    "result": outputs(source),
                 }
             logger.warning(
                 "[DirtyBirds] Prompt Enhance: empty completion (finish=%s).",
@@ -342,7 +389,7 @@ class DirtyBirdsPromptEnhance:
                     "db_prompt_enhance_response": [msg, ""],
                     "db_prompt_enhance_status": ["Prompt Enhance: error"],
                 },
-                "result": (source,),
+                "result": outputs(source),
             }
 
         raw_pos, raw_neg = _split_pos_neg(text)
@@ -355,13 +402,13 @@ class DirtyBirdsPromptEnhance:
             pos_out[:120],
             neg_out[:80],
         )
-        # The node emits a single enhanced-text output (the positive prompt).
+        # Keep the text socket and pass the enhanced prompt along the pipe.
         return {
             "ui": {
                 "db_prompt_enhance_response": [pos_out, neg_out],
                 "db_prompt_enhance_status": ["Prompt Enhance: on"],
             },
-            "result": (pos_out,),
+            "result": outputs(pos_out, neg_out),
         }
 
 
@@ -378,9 +425,10 @@ async def api_prompt_enhance_generate(request):
             enabled=bool(data.get("enabled", True)),
             instruction=str(data.get("instruction", "")),
             temperature=float(data.get("temperature", 0.7)),
-            max_tokens=int(data.get("max_tokens", 1024)),
             prompt_file=str(data.get("prompt_file", "")),
+            model=str(data.get("model", "")),
             text_in=str(data.get("text_in", "")),
+            gateway=str(data.get("gateway", BACKEND_LABEL)),
         )
         ui = result.get("ui", {})
         response = ui.get("db_prompt_enhance_response", ["", ""])
@@ -410,7 +458,12 @@ async def api_lm_models(request):
     endpoint = (request.rel_url.query.get("endpoint") or DEFAULT_ENDPOINT).strip()
     url = endpoint.rstrip("/") + "/models"
     try:
-        return web.json_response({"models": list_models(endpoint)})
+        # ``list_models`` uses urllib.  Calling it directly from this aiohttp
+        # handler blocks ComfyUI's event loop while a local gateway is slow or
+        # unavailable, leaving the queue UI at 0%.  Discovery must never hold
+        # up ComfyUI itself.
+        models = await asyncio.to_thread(list_models, endpoint)
+        return web.json_response({"models": models})
     except urllib.error.URLError as e:
         # LM Studio is optional. A local server that is not running is not a
         # ComfyUI warning, including while an old browser page reloads.
@@ -422,9 +475,9 @@ async def api_lm_models(request):
 
 @PromptServer.instance.routes.get("/dirtybirds/prompt-enhance-prompts")
 async def api_prompt_enhance_prompts(request):
-    """System prompts from user-files/LM Studio for the prompt flyout."""
+    """System prompts from user-files/Prompt Enhance for the prompt flyout."""
     try:
-        return web.json_response({"prompts": _load_lm_studio_prompts()})
+        return web.json_response({"prompts": _prompt_options(include_system=True)})
     except Exception as e:
         logger.warning("[DirtyBirds] prompt-enhance-prompts failed: %s", e)
         return web.json_response({"prompts": [], "error": str(e)})
@@ -434,7 +487,7 @@ async def api_prompt_enhance_prompts(request):
 async def api_prompt_enhance_presets(request):
     """Compatibility alias for older web UIs."""
     try:
-        prompts = _load_lm_studio_prompts()
+        prompts = _prompt_options()
         return web.json_response(
             {
                 "presets": [
@@ -454,4 +507,4 @@ async def api_prompt_enhance_presets(request):
 
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsPromptEnhance": DirtyBirdsPromptEnhance}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsPromptEnhance": "✍️ Prompt Enhance"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsPromptEnhance": "💡 Script Doctor"}

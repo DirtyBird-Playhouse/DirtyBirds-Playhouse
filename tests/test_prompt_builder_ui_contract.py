@@ -29,6 +29,27 @@ STYLE_CSS = ROOT / "web" / "css" / "style.css"
 SHARED_JS = ROOT / "web" / "db_shared.js"
 
 
+def test_prompt_enhance_leaves_completion_limits_to_the_model_host():
+    source = read_source(ROOT / "web" / "jsdirtybirds_prompt_enhance.js")
+
+    assert '"max_tokens"' in source  # removes the legacy serialized widget
+    assert '"TOKENS"' not in source
+    assert "maxTokensWidget" not in source
+
+
+def test_prompt_enhance_response_uses_the_height_the_user_gives_the_node():
+    source = read_source(ROOT / "web" / "jsdirtybirds_prompt_enhance.js")
+    css = read_source(ROOT / "web" / "css" / "style.css")
+
+    assert "DOM_WIDGET_CHROME" in source
+    assert "Number(panelWidget?.computedHeight)" in source
+    assert "panel.style.height = slot + \"px\"" in source
+    assert "node.setSize(node.computeSize())" not in source
+    response_block = css.split(".db-enhance-response {", 1)[1].split("}", 1)[0]
+    assert "flex: 1 1 80px" in response_block
+    assert "max-height: none" in response_block
+
+
 def test_dirty_talk_uses_comfyui_dom_widget_resize_contract():
     source = read_source(PROMPT_JS)
 
@@ -48,7 +69,7 @@ def test_dirty_talk_uses_comfyui_dom_widget_resize_contract():
     # allowed. There must be no recurring resize feedback loop.
     assert source.count("node.setSize(") == 2
     assert "db_prompt_layout_version" in source
-    assert "const layoutVersion = 4" in source
+    assert "const layoutVersion = 5" in source
     assert "node._dbMigratePromptLayout" in source
     assert "node.min_height = DB_MIN_H" in source
     assert "Math.max(node.min_height" not in source
@@ -77,13 +98,26 @@ def test_dirty_talk_panel_is_compact_without_an_inner_scrollbar():
     assert "w.computedHeight = 0" in shared_source
 
 
+def test_prompt_preview_has_readable_height_and_matching_layout_migration():
+    prompt_source = read_source(PROMPT_JS)
+    style = read_source(STYLE_CSS)
+
+    assert "const DB_PANEL_MIN_H = 444" in prompt_source
+    preview_split = style.split(".db-prompt-md-split {", 1)[1].split("}", 1)[0]
+    preview_box = style.split(".db-prompt-md-box {", 1)[1].split("}", 1)[0]
+    assert "height: 128px" in preview_split
+    assert "min-height: 128px" in preview_split
+    assert "height: 128px" in preview_box
+    assert "min-height: 128px" in preview_box
+
+
 def test_seed_row_is_first_and_cycler_travels_through_db_pipe():
     prompt_source = read_source(PROMPT_JS)
     loader_source = read_source(ROOT / "nodes" / "loader" / "__init__.py")
     sampler_source = read_source(ROOT / "nodes" / "sampler" / "__init__.py")
 
     prompt_backend = read_source(ROOT / "nodes" / "prompt" / "__init__.py")
-    assert '"🗨️ Prompt Builder"' in prompt_backend
+    assert '"✍️ The Script"' in prompt_backend
     assert "Dirty Talk · Prompt Builder" not in prompt_backend
     assert 'seedHead.textContent = "Seed"' in prompt_source
     assert 'wildcardHead.textContent = "Wildcard"' in prompt_source
@@ -98,13 +132,13 @@ def test_seed_row_is_first_and_cycler_travels_through_db_pipe():
     assert 'makeCollapsibleSectionLabel("Prompt Tools"' in prompt_source
     assert "panel.append(scriptLabel, posTA, negTA, primaryRow" in prompt_source
     assert 'text || "_empty_"' not in prompt_source
-    assert 'RETURN_NAMES = ("positive", "negative", "cycler_line")' in prompt_backend
-    # The cycler line travels on its own socket, straight to Sampler & Picker.
+    assert 'RETURN_NAMES = ("db_pipe",)' in prompt_backend
+    # The cycler line travels only in the pipe.
     # It must never ride on the prompt string again: a str subclass is destroyed
     # by any node that rebuilds the prompt (Prompt Enhance, a reroute, even a
     # no-op .strip()), and the overlay then fails silently.
-    assert "OUTPUT_IS_LIST = (True, False, True)" in prompt_backend
-    assert '"cycler_line": ("STRING"' in sampler_source
+    assert "OUTPUT_IS_LIST = (True,)" in prompt_backend
+    assert '"cycler_line": ("STRING"' not in sampler_source
     assert 'cycler_text = str(cycler_line or "").strip()' in sampler_source
     for source in (prompt_backend, loader_source, sampler_source):
         assert "db_cycler_text" not in source
@@ -131,15 +165,14 @@ def test_sampler_buttons_report_the_real_picker_state():
     assert "batchOn() || overlayOn()" in sampler
     assert "const batchOn = () => !!batchModeWidget?.value" in sampler
     assert "cyclerWired()" not in sampler.split("const pickerOff")[1][:200]
-    # The wire still decides whether a caption is drawn, so it is still checked
-    # — for the tooltip only, never for the picker state.
-    assert 'slot?.name === "cycler_line"' in sampler
+    assert "const cyclerWired" not in sampler
+    assert "Cycler lines carried through db_pipe" in sampler
     assert '"Text Overlay: ON · Picker off"' in sampler
 
 
 def test_generation_setup_name_describes_the_loader_role():
     loader = read_source(ROOT / "nodes" / "loader" / "__init__.py")
-    assert '"⚙️ Generation Setup"' in loader
+    assert '"🎬 Production Setup"' in loader
     assert "Foreplay · Load & Encode" not in loader
 
 
@@ -416,7 +449,9 @@ def test_save_prompt_does_not_resize_itself_from_onResize():
     # Heights are named constants, not measurements.
     assert re.search(r"const PANEL_COLLAPSED = \d+;", source)
     assert re.search(r"const PANEL_EXPANDED = \d+;", source)
-    assert re.search(r"const PANEL_WITH_IMAGE = \d+;", source)
+    assert "PANEL_WITH_IMAGE" not in source
+    assert "_dbSavePaintImages" not in source
+    assert "onDrawBackground" not in source
     assert "panel.scrollHeight" not in source.replace("panel.scrollHeight and", "")
 
 
@@ -533,7 +568,7 @@ def test_sampler_output_controls_are_grouped_at_the_bottom():
         not in sampler
     )
     assert sampler.index('addTitle("db_outputlabel", "Output")') > sampler.index(
-        "setImageSelectShown(false)"
+        'node.addDOMWidget("db_method_cols"'
     )
     assert ".db-sampler-output-controls" in style
     assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in style
@@ -541,6 +576,27 @@ def test_sampler_output_controls_are_grouped_at_the_bottom():
     assert "hideWidget as hideWidgetShared" in sampler
     assert "return hideWidgetShared(node, name)" in sampler
     assert "w.computeSize    = () => [0, 0]" not in sampler
+
+
+def test_sampler_method_panel_keeps_its_three_tracks_and_full_dom_height():
+    sampler = read_source(ROOT / "web" / "jsdirtybirds_sampler.js")
+    style = read_source(STYLE_CSS)
+
+    assert 'makeTwoColumn("db-talent-columns db-sampler-method-columns")' in sampler
+    assert "height: reserveHeight(METHOD_H)" in sampler
+    assert "getMinHeight: () => reserveHeight(METHOD_H)" in sampler
+    assert ".db-control-surface .db-sampler-method-columns" in style
+    assert "grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr) !important;" in style
+
+
+def test_sampler_never_invents_steps_or_cfg_while_widgets_are_unavailable():
+    sampler = read_source(ROOT / "web" / "jsdirtybirds_sampler.js")
+    shared = read_source(SHARED_JS)
+
+    assert "stepsWidget?.value ??" not in sampler
+    assert "cfgWidget?.value ??" not in sampler
+    assert 'valEl.textContent = "—";' in shared
+    assert "slider.disabled = true;" in shared
 
 
 def test_sampler_picker_only_closes_after_multi_selection_is_accepted():
@@ -629,15 +685,16 @@ def test_dirty_talk_optional_tool_states_are_clear_and_persisted():
     )
 
     image_backend = read_source(ROOT / "nodes" / "image" / "__init__.py")
-    assert '"📸 Image Loader"' in image_backend
+    assert '"📸 Reference Room"' in image_backend
     assert "Peep Show" not in image_backend
 
-    # Image-dependent tools are unavailable until Image Loader has an image.
-    assert "booruBtn.disabled = !available" in prompt
-    assert (
-        'booruBtn.title = available ? "" : "Load an image in Image Loader first"'
-        in prompt
-    )
+    # Booru stays available to offer setup help when Image Loader has no source.
+    assert "function openBooruHelperFlyout()" in prompt
+    assert '"Booru setup"' in prompt
+    assert '"Load in Image Loader"' in prompt
+    assert "booruBtn.disabled = false" in prompt
+    assert "loader._dbSetImageUrl?.(source)" in prompt
+    assert "node._dbSetImageUrl = (source)" in image
     assert 'new CustomEvent("dirtybirds:image-source-changed")' in image
     assert ".db-prompt-tool-grid .db-lib-btn:disabled" in style
 
@@ -670,14 +727,14 @@ def test_image_loader_captioning_uses_shared_controls_and_supports_batch():
     assert "const captionModes = [\"off\", \"single\", \"batch_folder\"]" in frontend
     assert "makeInput()" in frontend
     assert "makeTextarea()" in frontend
-    assert 'RETURN_NAMES = ("image", "mask", "caption", "all_captions")' in backend
+    assert 'RETURN_NAMES = ("db_pipe",)' in backend
     assert "run_caption_directory(" in backend
     assert 'sidecar = os.path.splitext(path)[0] + ".txt"' in captioning
     assert 'NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1"' in captioning
     assert "def caption_image_local(" in captioning
     assert "def build_caption_prompt(" in captioning
-    assert 'DEFAULT_HOST_ENDPOINT = "http://127.0.0.1:8000/v1"' in captioning
-    assert '"MODEL"' in frontend
+    assert 'DEFAULT_HOST_ENDPOINT = "http://127.0.0.1:1234/v1"' in captioning
+    assert '"GATEWAY"' in frontend
     assert "db-generation-two-column" in frontend
     assert "db-image-actions" in frontend
     assert "makeSelect" in frontend
@@ -695,7 +752,7 @@ def test_prompt_enhance_is_a_plain_text_in_text_out_node():
     backend = read_source(ROOT / "nodes" / "prompt_enhance" / "__init__.py")
     frontend = read_source(ROOT / "web" / "jsdirtybirds_prompt_enhance.js")
 
-    assert '"✍️ Prompt Enhance"' in backend
+    assert '"💡 Script Doctor"' in backend
     assert "The Muse · LLM Prompt Writer" not in backend
     # A real STRING input and output, wired through the graph like any node.
     assert '"text_in": ("STRING"' in backend
@@ -705,6 +762,14 @@ def test_prompt_enhance_is_a_plain_text_in_text_out_node():
 
     assert 'makeSectionLabel("Prompt Enhance")' in frontend
     assert 'makeSectionLabel("Enhancement Instructions")' in frontend
+    assert '"name": "Default", "file": "", "system": DEFAULT_SYSTEM' in backend
+    assert "def _prompt_options(include_system=False):" in backend
+    assert 'instructionWidget.value = prompt.system || ""' in frontend
+    assert 'instructionArea.value = instructionWidget?.value || ""' in frontend
+    assert 'model: modelWidget?.value || ""' in frontend
+    assert 'const modelSelect = makeSelect();' in frontend
+    assert 'async function loadModelOptions()' in frontend
+    assert '"model": ("STRING", {"default": ""})' in backend
     assert 'generateBtn.textContent = "Enhance Prompt"' in frontend
     assert "function wiredTextIn()" in frontend
     assert "text_in: sourceText" in frontend
@@ -712,7 +777,7 @@ def test_prompt_enhance_is_a_plain_text_in_text_out_node():
     assert "node.resizable = true" in frontend
     # A workflow load/restore must not probe optional LM Studio.
     assert "refreshLmStatus" not in frontend
-    assert '`${LM_STUDIO.label}: not checked`' in frontend
+    assert '`${selectedGateway()}: ${GATEWAYS[selectedGateway()]}`' in frontend
     assert '"/dirtybirds/lm-models?endpoint="' not in frontend
     # The old auto-detect-and-apply-to-Prompt-Builder machinery is gone.
     assert "promptBuildersByDistance" not in frontend

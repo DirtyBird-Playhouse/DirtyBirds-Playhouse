@@ -29,6 +29,7 @@ EXPECTED_NODES = {
     "DirtyBirdsPrompt",
     "DirtyBirdsLoadImage",
     "DirtyBirdsSampler",
+    "DirtyBirdsModelLineup",
     "DirtyBirdsPromptEnhance",
     "DirtyBirdsPipeIn",
     "DirtyBirdsPipeOut",

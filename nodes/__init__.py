@@ -24,8 +24,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 _NODE_PACKAGES = (
     "loader",
     "prompt",
+    "seed",
     "image",
     "sampler",
+    "audition",
     "prompt_enhance",
     "pipe",
     "trigger_words",

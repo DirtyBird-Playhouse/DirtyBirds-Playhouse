@@ -25,17 +25,11 @@ from aiohttp import web
 from server import PromptServer
 
 from .._openai_compat import clean_completion, message_text, resolve_first_model
+from .booru_tags import tags_from_aibooru_post
 
 logger = logging.getLogger(__name__)
 
 _AIBOORU_POST_URL = "https://aibooru.online/posts/{post_id}.json"
-_AIBOORU_TAG_FIELDS = (
-    "tag_string_general",
-    "tag_string_character",
-    "tag_string_copyright",
-    "tag_string_artist",
-    "tag_string_meta",
-)
 def _aibooru_post_id(url):
     parsed = urllib.parse.urlparse((url or "").strip())
     host = parsed.netloc.lower()
@@ -70,22 +64,6 @@ def _fetch_aibooru_post(url, timeout=15):
     if not isinstance(data, dict):
         raise ValueError("AIBooru response was not a post object")
     return data
-
-
-def _tags_from_aibooru_post(data):
-    seen = set()
-    tags = []
-    for field in _AIBOORU_TAG_FIELDS:
-        for tag in str(data.get(field) or "").split():
-            if tag and tag not in seen:
-                seen.add(tag)
-                tags.append(tag)
-    if not tags:
-        for tag in str(data.get("tag_string") or "").split():
-            if tag and tag not in seen:
-                seen.add(tag)
-                tags.append(tag)
-    return tags
 
 
 def _resolve_aibooru_image_url(data):
@@ -231,7 +209,7 @@ async def aibooru_post_tags(request):
 
     def work():
         data = _fetch_aibooru_post(url)
-        tags = _tags_from_aibooru_post(data)
+        tags = tags_from_aibooru_post(data)
         image_url = ""
         try:
             image_url = _resolve_aibooru_image_url(data)

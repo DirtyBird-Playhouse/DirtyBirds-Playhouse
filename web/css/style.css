@@ -81,6 +81,35 @@
   flex-shrink: 0;
 }
 
+/* Seed Remote uses the shared controls and tokens; only its layout lives here.
+   Section labels normally fill an entire standalone DOM widget. Inside this
+   panel they must take only their own row, leaving room for controls/status. */
+.db-seed-remote-panel {
+  padding: var(--db-panel-padding);
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-section-gap);
+}
+.db-seed-remote-panel > .db-section-label {
+  height: auto;
+  flex: none;
+}
+.db-seed-remote-panel .db-two-column > * {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.db-seed-remote-panel .db-seg {
+  height: auto;
+}
+.db-seed-remote-panel .db-seg > button {
+  flex: 1;
+  min-width: 0;
+}
+.db-seed-remote-panel .db-slider-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* ── Flyout Overlay ──────────────────────────────────────── */
 .db-flyout-overlay {
   position: fixed;
@@ -363,15 +392,6 @@
 }
 
 /* Shared selected-model preview (checkpoint + embedding) — identical size */
-.db-model-preview {
-  width: 100%;
-  height: 88px;
-  border-radius: 8px;
-  overflow: hidden;
-  background: #181818;
-  border: 1px solid #34343a;
-  box-sizing: border-box;
-}
 
 .db-sel-name {
   flex: 1;
@@ -733,8 +753,8 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   width: 100%;
-  height: 64px;
-  min-height: 64px;
+  height: 128px;
+  min-height: 128px;
   box-sizing: border-box;
   overflow: hidden;
   transition:
@@ -743,8 +763,8 @@
 }
 
 .db-prompt-md-box {
-  height: 64px;
-  min-height: 64px;
+  height: 128px;
+  min-height: 128px;
   padding: 7px 9px;
   border-radius: 6px;
   border: 1px solid #303238;
@@ -991,13 +1011,6 @@
   min-width: 0;
 }
 
-.db-enhance-token-input {
-  width: 100%;
-  min-width: 0;
-  height: 24px;
-  flex: 1;
-}
-
 .db-enhance-textarea {
   height: 64px;
   min-height: 64px;
@@ -1007,7 +1020,8 @@
 .db-enhance-response {
   height: 80px;
   min-height: 80px;
-  max-height: 80px;
+  max-height: none;
+  flex: 1 1 80px;
   color: #c9d7df;
 }
 
@@ -1025,17 +1039,6 @@
   font-size: 10px;
 }
 
-.db-url-preview {
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 180px;
-  border: 1px solid #34343a;
-  border-radius: 6px;
-  background: #181818;
-  overflow: hidden;
-  box-sizing: border-box;
-}
 
 .db-image-panel {
   display: flex;
@@ -1143,8 +1146,7 @@
   flex: 0 0 16px;
 }
 
-/* Fixed: the saved prompt is a few lines and does not earn extra room. Every
-   pixel the node gains goes to the image instead. */
+/* Prompt details stay compact; Finish owns the image comparison. */
 .db-saveprompt-markdown {
   height: 110px;
   min-height: 110px;
@@ -1153,46 +1155,83 @@
   color: #c9d7df;
 }
 
-/* Takes whatever height is left. This was a hard 150px, so dragging the node
-   taller grew the node and not the preview — the surplus showed up as blank
-   space under a thumbnail that never changed size. The min-height keeps it
-   readable when the node is at its smallest; the flex-basis of 0 stops the
-   150px floor from also acting as a starting size. */
-.db-saveprompt-image {
-  flex: 1 1 0;
-  min-height: 150px;
-  height: auto;
-}
-
-/* More than one image in the batch: a horizontal strip you can scroll through,
-   each image full height. A single image keeps the centred layout above. */
-.db-saveprompt-image.db-saveprompt-image-strip {
-  justify-content: flex-start;
-  gap: 6px;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-
-.db-control-surface .db-saveprompt-image-strip img,
-.db-saveprompt-image-strip img {
+.db-image-wipe {
+  position: relative;
   flex: 0 0 auto;
   height: 100%;
-  width: auto;
-  max-width: none;
+  min-height: 150px;
+  overflow: hidden;
+  border-radius: var(--db-radius);
+  background: var(--db-node-bg);
 }
-
-/* The saved image scales to whatever the preview box currently is, rather than
-   sitting at its natural size inside a bigger box. Qualified with
-   .db-control-surface to outrank the shared `.db-control-surface img` cap of
-   --db-preview-max-height (240px), which is declared later in this file and
-   would otherwise win on source order and stop the preview growing. */
-.db-control-surface .db-saveprompt-image img,
-.db-saveprompt-image img {
+.db-control-surface .db-image-wipe > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   max-width: 100%;
   max-height: 100%;
-  width: auto;
-  height: auto;
   object-fit: contain;
+}
+.db-image-wipe-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--db-accent);
+  pointer-events: none;
+}
+.db-image-wipe-labels {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  justify-content: space-between;
+  padding: var(--db-panel-padding);
+  color: var(--db-text);
+  font-size: var(--db-small-size);
+  pointer-events: none;
+}
+.db-image-wipe-labels > span {
+  background: var(--db-node-bg);
+  border-radius: var(--db-radius);
+  padding: 2px 4px;
+}
+.db-control-surface .db-image-wipe > .db-image-wipe-slider {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.db-image-wipe:focus-within {
+  outline: 1px solid var(--db-accent);
+  outline-offset: -1px;
+}
+.db-image-wipe-empty > .db-image-wipe-divider,
+.db-image-wipe-empty > .db-image-wipe-labels,
+.db-image-wipe-empty > .db-image-wipe-slider {
+  display: none;
+}
+.db-image-wipe .db-compare-caption {
+  top: auto;
+  bottom: var(--db-panel-padding);
+}
+.db-compare-navigation {
+  position: absolute;
+  left: var(--db-panel-padding);
+  right: var(--db-panel-padding);
+  bottom: calc(var(--db-control-height) + var(--db-row-gap));
+  align-items: center;
+  justify-content: center;
+  gap: var(--db-row-gap);
+  color: var(--db-text);
+  font-size: var(--db-small-size);
+}
+.db-compare-navigation button {
+  width: auto;
 }
 
 .db-saveprompt-settings {
@@ -1212,12 +1251,6 @@
   font-size: 10px;
 }
 
-.db-url-preview img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
-}
 
 .db-url-tools-status {
   min-height: 12px;
@@ -1582,15 +1615,14 @@
 
 /* ── Before/After compare + thumbnail strip ──────────────────────────── */
 /* Used by ✨ Finish, and by anything else that produces a changed image.
-   Both images are absolutely positioned in the same box so clicking flips
-   between them in place — the whole point of the control. */
+   Both images occupy the same box; a draggable divider reveals Before/After. */
 .db-compare {
   position: relative;
   background: #0b0b0b;
   border: 1px solid #303030;
   border-radius: 6px;
   overflow: hidden;
-  cursor: pointer;
+  cursor: ew-resize;
   user-select: none;
   box-sizing: border-box;
   width: 100%;
@@ -1702,6 +1734,16 @@
   min-width: 0;
 }
 
+/* Embedded headings must not inherit the full DOM-widget height. */
+.db-finish-column > .db-section-label {
+  height: 16px;
+  flex: 0 0 16px;
+}
+
+.db-finish-column > .db-compare {
+  flex-shrink: 0;
+}
+
 .db-inpaint-divider,
 .db-finish-divider {
   width: 1px;
@@ -1727,6 +1769,12 @@
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+.db-finish-upscale-hint {
+  min-height: 30px;
+  line-height: 1.35;
+  text-transform: none;
 }
 
 /* Dimmed, not hidden: CodeFormer Fidelity only applies to CodeFormer, and a
@@ -1777,84 +1825,7 @@
   text-overflow: ellipsis;
 }
 
-.db-pick-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 6px;
-  box-sizing: border-box;
-  align-items: start;
-  overflow: visible;
-}
-.db-pick-card {
-  position: relative;
-  min-width: 0;
-  border-radius: 8px;
-  overflow: hidden;
-  border: 1px solid #34343a;
-  outline: 2px solid transparent;
-  outline-offset: -2px;
-  cursor: pointer;
-  transition: outline-color 0.12s ease;
-}
-.db-pick-card.db-pick-sel {
-  outline-color: #5acc8a;
-}
-.db-pick-card img {
-  display: block;
-  width: 100%;
-  /* Bounded. With height:auto a portrait 832x1216 result rendered ~480px tall
-     inside a widget that reserved 96, so the images ran past the bottom of the
-     node and the Output heading, the two mode buttons and the Pick Timeout row
-     were drawn on top of them. Click a thumbnail for full size. */
-  height: 150px;
-  object-fit: contain;
-  background: #0d0d0f;
-}
-.db-pick-dims {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  font-size: 9px;
-  text-align: center;
-  padding: 2px 0;
-  color: #b9c6d2;
-  background: linear-gradient(0deg, rgba(0, 0, 0, 0.7), transparent);
-  font-variant-numeric: tabular-nums;
-  pointer-events: none;
-}
 
-/* Pick controls: buttons row + status/count row (status never truncates) */
-.db-pick-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  box-sizing: border-box;
-}
-.db-pick-btns {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.db-pick-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.db-pick-status {
-  flex: 1;
-  text-align: left;
-  font-size: 10px;
-  color: #888;
-  min-width: 0;
-}
-.db-pick-count {
-  flex: 0 0 auto;
-  font-size: 10px;
-  color: #9fb3c0;
-  font-variant-numeric: tabular-nums;
-}
 
 /* Generation Setup — one DOM owner, deterministic section heights. */
 .db-generation-panel {
@@ -2704,6 +2675,20 @@
 .db-control-surface .db-talent-columns > .db-talent-divider {
   display: none !important;
 }
+/* The Sampler's Method panel has a true three-track layout. It must not inherit
+   the generic two-column Talent layout or lose its center divider. */
+.db-control-surface .db-sampler-method-columns {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr) !important;
+  gap: 0 !important;
+  align-items: stretch;
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: hidden;
+}
+.db-control-surface .db-sampler-method-columns > .db-talent-divider {
+  display: block !important;
+}
 .db-control-surface img,
 .db-control-surface video {
   max-height: var(--db-preview-max-height);
@@ -2900,4 +2885,12 @@
 .db-wc-detail-entry:hover {
   border-color: var(--db-accent);
   background: var(--db-surface);
+}
+
+.db-cycler-overlay-limit {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  gap: var(--db-gap, 8px);
+  margin: var(--db-gap, 8px);
 }

@@ -14,6 +14,7 @@ Supported syntax (ImpactPack-compatible subset, plus roll-scoped variables):
   [[name=VALUE]]               -> resolve VALUE once, store as a variable, emit
                                   nothing (a "declaration")
   [[name]]                     -> substitute the stored variable value
+  [[join:part|part]]           -> expand each part, omit blanks, join with commas
 
 Variables make selections coherent across multiple tokens. Example: choose a
 clothing register once and reuse it so the outfit can't mix formal and casual:
@@ -51,6 +52,7 @@ _WEIGHT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*::\s*(.*)$", re.DOTALL)
 # excludes [ and ] so a declaration never swallows a neighbouring [[...]].
 _VAR_ASSIGN_RE = re.compile(r"\[\[(\w+)\s*=\s*([^\[\]]*)\]\]")
 _VAR_REF_RE = re.compile(r"\[\[(\w+)\]\]")
+_JOIN_RE = re.compile(r"\[\[join:([^\[\]]*)\]\]", re.DOTALL)
 _MAX_DEPTH = 50
 
 
@@ -124,6 +126,30 @@ def load_wildcard_dict():
                 logger.warning(
                     "[DirtyBirds] Could not load wildcard file %s: %s", path, e
                 )
+    return result
+
+
+def load_lora_wildcard_dict():
+    """Return the dynamic ``loras`` wildcard from ComfyUI's LoRA registry.
+
+    Only model names are read. The returned values are prompt tags, so using
+    ``__loras__`` inserts one randomly selected LoRA at the default strength.
+    Keep this optional so the standalone wildcard engine remains ComfyUI-free.
+    """
+    try:
+        import folder_paths
+
+        names = folder_paths.get_filename_list("loras")
+    except Exception:
+        return {}
+    values = [f"<lora:{name}:1.0>" for name in names if str(name).strip()]
+    return {"loras": values} if values else {}
+
+
+def load_prompt_wildcard_dict():
+    """Load file wildcards plus the dynamic LoRA wildcard."""
+    result = load_wildcard_dict()
+    result.update(load_lora_wildcard_dict())
     return result
 
 
@@ -259,7 +285,7 @@ def _resolve_wildcard(match, wd, rng):
     return rng.choice(values)
 
 
-def _resolve_fragment(text, wd, rng, variables):
+def _resolve_fragment(text, wd, rng, variables, depth=0):
     """Resolve variable declarations/references, {...} groups and __wildcards__.
 
     Runs to a fixed point (bounded by _MAX_DEPTH) since a resolved value may
@@ -273,13 +299,25 @@ def _resolve_fragment(text, wd, rng, variables):
     returned unchanged after a single no-op pass, so existing prompts behave
     exactly as before."""
 
+    if depth > _MAX_DEPTH:
+        return text
+
+    def _join(m):
+        # Resolve parts separately so commas within a part remain untouched.
+        parts = [
+            _resolve_fragment(part, wd, rng, variables, depth + 1).strip()
+            for part in m.group(1).split("|")
+        ]
+        return ", ".join(part for part in parts if part)
+
     def _assign(m):
-        variables[m.group(1)] = _resolve_fragment(m.group(2), wd, rng, variables)
+        variables[m.group(1)] = _resolve_fragment(m.group(2), wd, rng, variables, depth + 1)
         return ""
 
     out = text
     for _ in range(_MAX_DEPTH):
-        new = _VAR_ASSIGN_RE.sub(_assign, out)
+        new = _JOIN_RE.sub(_join, out)
+        new = _VAR_ASSIGN_RE.sub(_assign, new)
         new = _VAR_REF_RE.sub(lambda m: variables.get(m.group(1), m.group(0)), new)
         new = _DYNAMIC_RE.sub(lambda m: _resolve_dynamic(m, rng), new)
         new = _WILDCARD_RE.sub(lambda m: _resolve_wildcard(m, wd, rng), new)

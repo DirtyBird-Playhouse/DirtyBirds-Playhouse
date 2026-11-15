@@ -179,25 +179,21 @@ class DirtyBirdsFinish:
                         "min": 0.0,
                         "max": 1.0,
                         "step": 0.05,
-                        "tooltip": "Blend between the original upscaled face and "
+                        "tooltip": "Face Restore strength. 0 bypasses restoration; "
+                        "0.10 uses 10% restored and 90% original. Blend between the original upscaled face and "
                         "the restored face. Lower values retain more freckles, "
                         "pores, and identity detail; 1 uses the restored face fully.",
                     },
                 ),
             },
-            # Both optional, because either one can supply the image. Marking
-            # `image` required makes ComfyUI refuse to queue a graph that feeds
-            # the node entirely through the pipe, which is the normal way to
-            # wire it inside a DirtyBirds chain. The check for "neither is
-            # connected" is in finish() instead, same as 💾 Save Prompt.
+            # The pipe carries the image; component routing belongs in Pipe In/Out.
             "optional": {
-                "image": ("IMAGE",),
                 "db_pipe": (PIPE_INPUT,),
             },
         }
 
-    RETURN_TYPES = (PIPE_TYPE, "IMAGE")
-    RETURN_NAMES = ("db_pipe", "image")
+    RETURN_TYPES = (PIPE_TYPE,)
+    RETURN_NAMES = ("db_pipe",)
     FUNCTION = "finish"
     CATEGORY = "DirtyBirds"
     # Required, not cosmetic. ComfyUI only executes nodes on the dependency path
@@ -224,9 +220,11 @@ class DirtyBirdsFinish:
         if image is None and db_pipe is not None:
             image = db_pipe.get("images")
         if image is None:
+            if db_pipe is not None:
+                return (dict(db_pipe),)
             raise ValueError(
-                "✨ Finish has no image: connect the image input, or connect a "
-                "db_pipe that carries one."
+                "✨ Finish has no image: connect db_pipe carrying an image. "
+                "Use Pipe In to add an image from another node."
             )
 
         final_image = image
@@ -238,7 +236,13 @@ class DirtyBirdsFinish:
 
         # 2. Face restore after the upscale, which softens faces.
         method = str(face_restore or FACE_RESTORE_OFF)
-        if method != FACE_RESTORE_OFF:
+        try:
+            restore_strength = max(0.0, min(1.0, float(face_restore_strength)))
+        except (TypeError, ValueError):
+            restore_strength = 0.75
+        # Zero is a true bypass: do not load/run the model or convert the
+        # original tensor's dtype/device only to blend it back at weight zero.
+        if method != FACE_RESTORE_OFF and restore_strength > 0.0:
             if FaceRestoreManager is None:
                 raise RuntimeError(
                     f"Face restore is unavailable ({_FACE_RESTORE_ERROR}). Run "
@@ -253,10 +257,6 @@ class DirtyBirdsFinish:
             restored_faces = FaceRestoreManager.get_instance().restore(
                 original_faces, method, fidelity, align=True
             )
-            try:
-                restore_strength = max(0.0, min(1.0, float(face_restore_strength)))
-            except (TypeError, ValueError):
-                restore_strength = 0.75
             # Model-backed restoration runs on ComfyUI's model device, while
             # incoming IMAGE tensors commonly live on CPU. lerp requires both
             # operands to share device and dtype.
@@ -278,17 +278,20 @@ class DirtyBirdsFinish:
         pipe["images"] = final_image
         if "loader_settings" in pipe:
             pipe["loader_settings"] = copy.copy(pipe["loader_settings"])
-        result = (pipe, final_image)
+        result = (pipe,)
 
         preview = compare_preview(
             image,
             final_image,
             _summarize(
-                upscale_model, method, sharpen, codeformer_fidelity, final_image
-            ),
+                upscale_model,
+                method if restore_strength > 0.0 else FACE_RESTORE_OFF,
+                sharpen, codeformer_fidelity, final_image
+            ) + f" · Restore {restore_strength:.2f}",
+            full_size=True,
         )
         return {"ui": preview, "result": result} if preview else result
 
 
 NODE_CLASS_MAPPINGS = {"DirtyBirdsFinish": DirtyBirdsFinish}
-NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsFinish": "✨ Finish"}
+NODE_DISPLAY_NAME_MAPPINGS = {"DirtyBirdsFinish": "✨ Final Touch"}

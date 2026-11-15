@@ -185,6 +185,7 @@ app.registerExtension({
       urlInput.style.cssText +=
         "flex:0 0 auto;height:24px;width:100%;box-sizing:border-box;";
       urlInput.value = String(imageUrlWidget?.value || "");
+      node._dbGetImageUrl = () => urlInput.value.trim();
 
       const sourceSummary = document.createElement("div");
       sourceSummary.className = "db-image-source-summary";
@@ -213,26 +214,49 @@ app.registerExtension({
       // so the image shows in the node immediately (also gives Booru/Caption a
       // live image to work from). Debounced so typing doesn't fire per keystroke.
       let _urlPreviewTimer = null;
-      function previewFromUrl(raw) {
+      let urlPreviewVersion = 0;
+      async function previewFromUrl(raw) {
+        const version = ++urlPreviewVersion;
         const src = String(raw || "").trim();
         if (!src) {
           restoreSelectedFilePreview();
           return;
         }
-        const url = /^https?:\/\//i.test(src)
+        let url = /^https?:\/\//i.test(src)
           ? src
           : `/view?filename=${encodeURIComponent(src)}&type=input`;
         setStatus("Loading preview...");
+        // AIBooru post pages are HTML; resolve the image without changing the
+        // source widget, which Prompt Builder needs for tag lookup.
+        if (/^https:\/\/(?:www\.)?aibooru\.online(?:\/|$)/i.test(src)) {
+          try {
+            const response = await fetch(
+              `/dirtybirds/aibooru-post-tags?url=${encodeURIComponent(src)}`,
+            );
+            const data = await response.json();
+            if (version !== urlPreviewVersion) return;
+            if (!response.ok || !data.image_url)
+              throw new Error(data.error || "AIBooru post has no preview image.");
+            url = data.image_url;
+          } catch (error) {
+            if (version === urlPreviewVersion)
+              setStatus(error.message || "Could not resolve AIBooru image.", "err");
+            return;
+          }
+        }
         const img = new Image();
         img.onload = () => {
+          if (version !== urlPreviewVersion) return;
           node.imgs = [img];
           node.imageIndex = 0;
           showPreview(img);
           setStatus(`${img.naturalWidth} × ${img.naturalHeight}`, "ok");
           node.setDirtyCanvas(true, true);
         };
-        img.onerror = () =>
-          setStatus("Could not load preview from that URL/path.", "err");
+        img.onerror = () => {
+          if (version === urlPreviewVersion)
+            setStatus("Could not load preview from that URL/path.", "err");
+        };
         img.src = url;
       }
       function scheduleUrlPreview() {
@@ -246,6 +270,7 @@ app.registerExtension({
         if (imageUrlWidget) imageUrlWidget.value = urlInput.value;
         paintSourceSummary();
         scheduleUrlPreview();
+        node._dbImageSourceChangedAt = performance.now();
         window.dispatchEvent(
           new CustomEvent("dirtybirds:image-source-changed"),
         );
@@ -283,6 +308,7 @@ app.registerExtension({
         previewFromUrl("");
         setStatus("");
         syncUrlClear();
+        node._dbImageSourceChangedAt = performance.now();
         window.dispatchEvent(
           new CustomEvent("dirtybirds:image-source-changed"),
         );
@@ -291,6 +317,16 @@ app.registerExtension({
       urlInput.addEventListener("input", syncUrlClear);
       urlWrap.append(urlInput, urlClear);
       syncUrlClear();
+
+      // Prompt Builder's Booru helper uses this public node method instead of
+      // reaching into the DOM. It keeps the source widget, summary, preview,
+      // and image-dependent tools in sync just as if the user pasted the URL.
+      node._dbSetImageUrl = (source) => {
+        urlInput.value = String(source || "").trim();
+        urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+        syncUrlClear();
+        previewFromUrl(urlInput.value);
+      };
 
       const fileInput = makeInput();
       fileInput.type = "file";
@@ -311,6 +347,7 @@ app.registerExtension({
         imageWidget.callback?.(path);
         paintSourceSummary();
         restoreSelectedFilePreview();
+        node._dbImageSourceChangedAt = performance.now();
         window.dispatchEvent(
           new CustomEvent("dirtybirds:image-source-changed"),
         );
@@ -557,37 +594,65 @@ app.registerExtension({
         if (captionApiKeyWidget) captionApiKeyWidget.value = captionKeyInput.value;
       });
 
-      const captionEndpointInput = makeInput();
-      captionEndpointInput.type = "text";
-      captionEndpointInput.className = "db-text-input";
-      captionEndpointInput.placeholder = "http://host:port/v1";
-      captionEndpointInput.value = String(
-        captionEndpointWidget?.value || "http://127.0.0.1:8000/v1",
-      );
-      captionEndpointInput.addEventListener("input", () => {
-        if (captionEndpointWidget)
-          captionEndpointWidget.value = captionEndpointInput.value;
-      });
       const captionProviderLabels = {
         joycaption_local: "Local JoyCaption",
-        openai_host: "OpenAI-compatible host",
-        nvidia: "NVIDIA",
+        lm_studio: "LM Studio",
+        dirtybirds_local_lm: "DirtyBirds Local LM",
       };
-      const captionProviderControl = makeFlyoutBtn(node, "MODEL", {
-        getValues: () => ["joycaption_local", "openai_host", "nvidia"],
+      const captionProviderControl = makeFlyoutBtn(node, "GATEWAY", {
+        getValues: () => ["lm_studio", "joycaption_local", "dirtybirds_local_lm"],
         getCurrent: () => String(captionProviderWidget?.value || "joycaption_local"),
         displayFn: (value) => captionProviderLabels[value] || value,
         onPick: (value) => setCaptionProvider(value),
       });
 
-      const captionModelInput = makeInput();
-      captionModelInput.type = "text";
-      captionModelInput.className = "db-text-input";
-      captionModelInput.placeholder = "vision model ID";
-      captionModelInput.value = String(captionModelWidget?.value || "");
-      captionModelInput.addEventListener("input", () => {
-        if (captionModelWidget) captionModelWidget.value = captionModelInput.value;
+      let captionModels = [];
+      let captionModelsLoading = false;
+      let captionModelsError = "";
+      const captionModelControl = makeFlyoutBtn(node, "MODEL", {
+        getValues: () => captionModels,
+        getCurrent: () => String(captionModelWidget?.value || ""),
+        getLabel: () => {
+          if (captionModelsLoading) return "Loading local models…";
+          return String(
+            captionModelWidget?.value || captionModelsError || "No local models available",
+          );
+        },
+        onPick: (value) => {
+          if (captionModelWidget) captionModelWidget.value = value;
+        },
       });
+
+      async function loadCaptionModels() {
+        const provider = String(captionProviderWidget?.value || "joycaption_local");
+        if (provider === "joycaption_local") return;
+        const endpoint = String(captionEndpointWidget?.value || "").trim();
+        if (!endpoint) return;
+        captionModelsLoading = true;
+        captionModelControl.refresh();
+        try {
+          const response = await fetch(
+            `/dirtybirds/lm-models?endpoint=${encodeURIComponent(endpoint)}`,
+          );
+          const data = await response.json();
+          captionModels = Array.isArray(data?.models) ? data.models : [];
+          captionModelsError = captionModels.length
+            ? ""
+            : String(data?.error || "No local models available");
+          const current = String(captionModelWidget?.value || "");
+          const selected = captionModels.includes(current)
+            ? current
+            : captionModels[0] || "";
+          if (selected && captionModelWidget) captionModelWidget.value = selected;
+        } catch (_) {
+          captionModels = [];
+          captionModelsError = "Could not reach the selected local gateway";
+        } finally {
+          captionModelsLoading = false;
+          captionModelControl.refresh();
+          node.setDirtyCanvas?.(true);
+        }
+      }
 
       const captionLocalOptions = document.createElement("div");
       captionLocalOptions.className = "db-image-actions";
@@ -620,6 +685,8 @@ app.registerExtension({
       captionPromptInput.addEventListener("input", () => {
         if (captionPromptWidget) captionPromptWidget.value = captionPromptInput.value;
       });
+      const defaultCaptionSystemPrompt =
+        "You are a helpful image captioner.";
       const captionSystemPromptInput = makeTextarea();
       captionSystemPromptInput.className = "db-script-textarea";
       captionSystemPromptInput.placeholder = "System prompt (optional)";
@@ -629,6 +696,12 @@ app.registerExtension({
         if (captionSystemPromptWidget)
           captionSystemPromptWidget.value = captionSystemPromptInput.value;
       });
+      function ensureCaptionSystemPrompt() {
+        if (String(captionSystemPromptWidget?.value || "").trim()) return;
+        if (captionSystemPromptWidget)
+          captionSystemPromptWidget.value = defaultCaptionSystemPrompt;
+        captionSystemPromptInput.value = defaultCaptionSystemPrompt;
+      }
       const captionSystemPromptContent = document.createElement("div");
       captionSystemPromptContent.className = "db-collapsible-content";
       captionSystemPromptContent.style.display = "none";
@@ -757,9 +830,8 @@ app.registerExtension({
       captionFields.append(
         captionDirectoryInput,
         captionProviderControl.row,
-        captionEndpointInput,
         captionKeyInput,
-        captionModelInput,
+        captionModelControl.row,
         captionLocalOptions,
         captionSplit,
         captionHint,
@@ -770,30 +842,40 @@ app.registerExtension({
         const provider = String(
           captionProviderWidget?.value || "joycaption_local",
         );
-        const hosted = provider === "openai_host";
         const local = provider === "joycaption_local";
-        captionEndpointInput.style.display = hosted ? "block" : "none";
-        captionKeyInput.style.display = local ? "none" : "block";
-        captionKeyInput.placeholder = hosted
-          ? "API key (optional for local hosts)"
-          : "NVIDIA API key (or use NVIDIA_API_KEY)";
+        captionKeyInput.style.display = "none";
         captionLocalOptions.style.display = local ? "grid" : "none";
         // Local JoyCaption has one supported model, so showing a model field
         // implies a choice that does not exist. Remote backends retain it.
-        captionModelInput.style.display = local ? "none" : "block";
+        captionModelControl.row.style.display = local ? "none" : "flex";
       }
       function setCaptionProvider(next) {
         if (captionProviderWidget) captionProviderWidget.value = next;
+        ensureCaptionSystemPrompt();
+        if (captionEndpointWidget) {
+          captionEndpointWidget.value =
+            next === "dirtybirds_local_lm"
+              ? "http://127.0.0.1:8765/v1"
+              : "http://127.0.0.1:1234/v1";
+        }
         if (next === "joycaption_local") {
-          captionModelInput.value =
-            "fancyfeast/llama-joycaption-beta-one-hf-llava";
-          if (captionModelWidget) captionModelWidget.value = captionModelInput.value;
-        } else if (next === "nvidia") {
-          captionModelInput.value = "meta/llama-3.2-11b-vision-instruct";
-          if (captionModelWidget) captionModelWidget.value = captionModelInput.value;
+          if (captionModelWidget)
+            captionModelWidget.value = "fancyfeast/llama-joycaption-beta-one-hf-llava";
+        } else {
+          ensureCaptionSystemPrompt();
+          void loadCaptionModels();
         }
         paintCaptionProvider();
         syncPanelH();
+      }
+
+      if (!captionProviderLabels[String(captionProviderWidget?.value || "")]) {
+        setCaptionProvider("lm_studio");
+      } else if (String(captionProviderWidget?.value) !== "joycaption_local") {
+        ensureCaptionSystemPrompt();
+        void loadCaptionModels();
+      } else {
+        ensureCaptionSystemPrompt();
       }
 
       function paintCaptionMode() {

@@ -58,10 +58,17 @@ def test_positives_and_cycler_lines_stay_index_aligned():
     """Prompt Builder emits both as lists; ComfyUI expands them in lockstep, so
     image i must carry the caption from line i."""
     lines = cycler.cycle_text("red dress\nblue coat\ngreen hat")
-    positives = [cycler.append_positive("portrait", item) for item in lines]
+    positives = [cycler.append_positive("portrait", item, separator=" ") for item in lines]
     assert len(positives) == len(lines)
     for positive, line in zip(positives, lines):
         assert positive.endswith(line)
+
+
+def test_cycler_join_adds_no_punctuation_or_separator_for_blank_lines():
+    assert cycler.append_positive("portrait", "red dress", separator=" ") == "portrait red dress"
+    assert cycler.append_positive("portrait", ", red dress", separator=" ") == "portrait , red dress"
+    assert cycler.append_positive("portrait", "   ", separator=" ") == "portrait"
+    assert cycler.append_positive("", "red dress", separator=" ") == "red dress"
 
 
 def test_overlay_updates_each_batch_image_without_resizing():

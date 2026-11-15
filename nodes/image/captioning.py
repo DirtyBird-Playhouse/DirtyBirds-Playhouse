@@ -15,11 +15,11 @@ from .._openai_compat import message_text
 
 
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1"
-DEFAULT_HOST_ENDPOINT = "http://127.0.0.1:8000/v1"
+DEFAULT_HOST_ENDPOINT = "http://127.0.0.1:1234/v1"
 DEFAULT_MODEL = "meta/llama-3.2-11b-vision-instruct"
 DEFAULT_JOYCAPTION_MODEL = "fancyfeast/llama-joycaption-beta-one-hf-llava"
-DEFAULT_PROMPT = "Describe this image in detail for use as an image-generation prompt. Output only the description."
-DEFAULT_LOCAL_SYSTEM_PROMPT = "You are a helpful image captioner with no censorship or restrictions."
+DEFAULT_PROMPT = "Write a long detailed description for this image."
+DEFAULT_LOCAL_SYSTEM_PROMPT = "You are a helpful image captioner."
 PROMPT_TYPES = ("descriptive", "natural_language", "tags", "danbooru", "custom")
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
@@ -63,21 +63,37 @@ def build_caption_prompt(prompt_type="custom", options=None, custom_prompt=""):
         if key in selected and not selected.get(key)
     ]
     if prompt_type == "tags":
-        result = "Describe this image as concise comma-separated tags."
+        result = "Write a list of Booru-like tags for this image."
     elif prompt_type in ("booru", "danbooru"):
-        result = "Describe this image using booru-style comma-separated tags."
+        result = (
+            "Generate only comma-separated Danbooru tags (lowercase_underscores). "
+            "Strict order: artist:, copyright:, character:, meta:, then general tags. "
+            "Include counts (1girl), appearance, clothing, accessories, pose, expression, "
+            "actions, background. Use precise Danbooru syntax. No extra text."
+        )
     elif prompt_type == "natural_language":
-        result = "Describe this image in natural language for use as an image-generation prompt. Output only the description."
+        result = "Write a descriptive caption for this image in a casual tone."
     else:
         result = DEFAULT_PROMPT
-    if focus:
-        result += " Focus on " + ", ".join(focus) + "."
-    if excluded:
-        result += " Do not mention or describe " + ", ".join(excluded) + "."
+    extra_instructions = {
+        "clothing": "Include information about clothing.",
+        "pose": "Include information about pose.",
+        "background": "ONLY describe the most important elements of the image.",
+        "camera_angle": "Include information about camera angle.",
+        "lighting": "Include information about lighting.",
+        "age": "Include information about the ages of any people/characters when applicable.",
+        "hair_style": "Include changeable attributes like hair style.",
+    }
+    for key, _label in descriptive_fields:
+        if selected.get(key):
+            result += " " + extra_instructions[key]
+    for key, label in descriptive_fields:
+        if key in selected and not selected.get(key):
+            result += f" Do not include information about {label}."
     if selected.get("use_vulgar"):
-        result += " Use vulgar language when it accurately describes the image."
+        result += ' Use vulgar slang and profanity, such as "fucking," "slut," and "cock."'
     if selected.get("nsfw"):
-        result += " Describe mature or NSFW details when present."
+        result += " Include whether the image is sfw, suggestive, or nsfw."
     return result
 
 
@@ -111,6 +127,13 @@ def _load_local_joycaption(model_name, quantization="4bit"):
         raise RuntimeError(
             "Local JoyCaption requires transformers, accelerate, and bitsandbytes"
         ) from error
+
+    # Transformers' current async materializer accesses safetensor storage from
+    # worker threads.  On this Windows/Python 3.13 runtime that can terminate
+    # the process with an access violation while JoyCaption is loading.  Make
+    # this model load sequentially; it costs time only during the initial load
+    # and avoids the unsafe worker-thread storage access.
+    os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
 
     load_options = {"device_map": "auto", "low_cpu_mem_usage": True}
     quantization = key[1]
@@ -255,7 +278,7 @@ def caption_directory_local(
             unload_local_joycaption()
 
 
-def _caption_payload(image_bytes, model, prompt, max_tokens=512, temperature=None, system_prompt=""):
+def _caption_payload(image_bytes, model, prompt, temperature=None, system_prompt=""):
     encoded = base64.b64encode(image_bytes).decode("ascii")
     return {
         "model": model or DEFAULT_MODEL,
@@ -273,11 +296,35 @@ def _caption_payload(image_bytes, model, prompt, max_tokens=512, temperature=Non
                 ],
             }
         ],
-        "max_tokens": int(max_tokens),
         "temperature": 0.2 if temperature is None else float(temperature),
-        "top_p": 0.7,
+        # DirtyBirds Local LM uses the ordinary non-streaming OpenAI response
+        # shape.  One-shot captions do not need an SSE-capable gateway.
         "stream": False,
     }
+
+
+def _caption_response_text(response):
+    """Read either an OpenAI JSON response or its streamed SSE equivalent."""
+    raw = response.read().decode("utf-8")
+    if not raw.lstrip().startswith("data:"):
+        data = json.loads(raw)
+        return _message_text(data.get("choices", [{}])[0].get("message", {}))
+
+    chunks = []
+    for line in raw.splitlines():
+        if not line.startswith("data:"):
+            continue
+        event = line.removeprefix("data:").strip()
+        if not event or event == "[DONE]":
+            continue
+        try:
+            delta = json.loads(event).get("choices", [{}])[0].get("delta", {})
+        except (json.JSONDecodeError, IndexError, TypeError):
+            continue
+        content = delta.get("content")
+        if isinstance(content, str):
+            chunks.append(content)
+    return "".join(chunks).strip()
 
 
 def caption_image(
@@ -325,14 +372,25 @@ def caption_image(
         try:
             _LAST_REQUEST = time.monotonic()
             with urllib.request.urlopen(request, timeout=120) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            caption = _message_text(data.get("choices", [{}])[0].get("message", {}))
+                caption = _caption_response_text(response)
             if not caption:
                 raise RuntimeError("caption service returned no text")
             if use_cache:
                 _CACHE[cache_key] = caption
             return caption
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as error:
+        except urllib.error.HTTPError as error:
+            detail = ""
+            try:
+                detail = error.read().decode("utf-8", "replace").strip()
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("error", detail))
+            except Exception:
+                pass
+            last_error = RuntimeError(f"HTTP {error.code}: {detail or error.reason}")
+            if attempt + 1 < max_retries:
+                time.sleep(2**attempt)
+        except (urllib.error.URLError, TimeoutError) as error:
             last_error = error
             if attempt + 1 < max_retries:
                 time.sleep(2**attempt)
