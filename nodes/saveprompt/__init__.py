@@ -16,28 +16,23 @@ import folder_paths
 from aiohttp import web
 from server import PromptServer
 
-from ..utils.paths import pack_root
+from ..utils.paths import user_folder
 from .summary import generation_summary, summary_line
 from .._pipe_type import PIPE_INPUT
 
 logger = logging.getLogger(__name__)
 
-# Repo-root user_files/prompts/My_Prompts.txt. The pack root is derived from the
-# file layout (see utils.paths.pack_root) so the path is portable across installs
-# instead of a machine-specific absolute path.
-_REPO_ROOT = pack_root()
-DEFAULT_PROMPTS_FILE = os.path.join(
-    _REPO_ROOT, "user_files", "prompts", "My_Prompts.txt"
-)
+def _default_prompts_file():
+    return os.path.join(user_folder("prompts"), "My_Prompts.txt")
 
 
 def _prompt_browser_root(path=""):
-    raw = (path or "").strip() or os.path.dirname(DEFAULT_PROMPTS_FILE)
+    raw = (path or "").strip() or os.path.dirname(_default_prompts_file())
     raw = os.path.expanduser(raw)
     if os.path.isfile(raw):
         raw = os.path.dirname(raw)
     if not os.path.isdir(raw):
-        raw = os.path.dirname(DEFAULT_PROMPTS_FILE)
+        raw = os.path.dirname(_default_prompts_file())
     return os.path.abspath(raw)
 
 
@@ -80,7 +75,7 @@ def _append_prompt(prompts_file, text):
     text = (text or "").strip()
     if not text:
         return False
-    path = os.path.expanduser((prompts_file or "").strip() or DEFAULT_PROMPTS_FILE)
+    path = os.path.expanduser((prompts_file or "").strip() or _default_prompts_file())
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         f.write(text + "\n")
@@ -98,7 +93,7 @@ def _collect_prompt_files(folder):
 
 
 def _prompt_file_from_name(name):
-    base = os.path.dirname(DEFAULT_PROMPTS_FILE)
+    base = os.path.dirname(_default_prompts_file())
     name = str(name or "").replace("\\", "/").strip().lstrip("/")
     if not name or "/" in name or ".." in name or not name.lower().endswith(".txt"):
         raise web.HTTPBadRequest(text="invalid prompt file")
@@ -115,7 +110,7 @@ async def api_saved_prompts(request):
     Save Image & Prompt owns the file location. This route reads only .txt prompt
     library files, not wildcard/style files.
     """
-    folder = os.path.dirname(DEFAULT_PROMPTS_FILE)
+    folder = os.path.dirname(_default_prompts_file())
     files = _collect_prompt_files(folder)
     prompts, items, seen = [], [], set()
     for path in files:
@@ -188,7 +183,7 @@ async def api_saveprompt_write_text(request):
     except Exception as e:
         logger.warning("[DirtyBirds] Save Image & Prompt text save failed: %s", e)
         return web.json_response({"ok": False, "error": str(e)}, status=400)
-    path = os.path.expanduser(prompts_file or DEFAULT_PROMPTS_FILE)
+    path = os.path.expanduser(prompts_file or _default_prompts_file())
     return web.json_response({"ok": True, "path": os.path.basename(path)})
 
 
@@ -204,7 +199,7 @@ class DirtyBirdsSavePrompt:
         return {
             "required": {
                 "filename_prefix": ("STRING", {"default": "DirtyBirds"}),
-                "prompts_file": ("STRING", {"default": DEFAULT_PROMPTS_FILE}),
+                "prompts_file": ("STRING", {"default": "", "tooltip": "Leave empty to use the DirtyBirds saved prompts folder."}),
             },
             "optional": {
                 "pipe": (PIPE_INPUT,),
@@ -224,7 +219,7 @@ class DirtyBirdsSavePrompt:
     def save(
         self,
         filename_prefix="DirtyBirds",
-        prompts_file=DEFAULT_PROMPTS_FILE,
+        prompts_file="",
         pipe=None,
         images=None,
         positive=None,

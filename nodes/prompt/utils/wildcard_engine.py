@@ -40,6 +40,14 @@ WILDCARDS_DIR = os.path.join(
     os.path.dirname(__file__), "..", "..", "..", "user_files", "wildcards"
 )
 
+def wildcard_directory():
+    if not __package__:
+        return WILDCARDS_DIR
+    from ...utils.paths import user_folder
+
+    return user_folder("wildcards")
+
+
 # Non-greedy on purpose. `\w` matches `_`, so a greedy `+` made two tokens
 # written back to back — `__a____b__` — match as ONE key whose name contained
 # the separating underscores. No such key exists, so the whole run printed
@@ -81,12 +89,13 @@ def load_wildcard_dict():
 
     Re-read on each call so edits to the files show up without a restart."""
     result = {}
+    folder = wildcard_directory()
     try:
-        os.makedirs(WILDCARDS_DIR, exist_ok=True)
+        os.makedirs(folder, exist_ok=True)
     except Exception as e:
         logger.warning(
             "[DirtyBirds] Could not create/access wildcards folder %s: %s",
-            WILDCARDS_DIR,
+            folder,
             e,
         )
         return result
@@ -96,10 +105,10 @@ def load_wildcard_dict():
         yaml = None
 
     try:
-        walker = list(os.walk(WILDCARDS_DIR, followlinks=True))
+        walker = list(os.walk(folder, followlinks=True))
     except Exception as e:
         logger.warning(
-            "[DirtyBirds] Could not walk wildcards folder %s: %s", WILDCARDS_DIR, e
+            "[DirtyBirds] Could not walk wildcards folder %s: %s", folder, e
         )
         return result
 
@@ -108,7 +117,7 @@ def load_wildcard_dict():
             path = os.path.join(root, file)
             try:
                 if file.endswith(".txt"):
-                    rel = os.path.relpath(path, WILDCARDS_DIR)
+                    rel = os.path.relpath(path, folder)
                     key = _normalize_key(os.path.splitext(rel)[0])
                     with open(path, "r", encoding="UTF-8", errors="ignore") as f:
                         lines = [ln.strip() for ln in f]

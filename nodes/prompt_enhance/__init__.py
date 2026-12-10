@@ -16,7 +16,7 @@ import urllib.error
 from server import PromptServer
 from aiohttp import web
 
-from ..utils.paths import pack_root, user_files_dir
+from ..utils.paths import user_folder
 from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 from .._openai_compat import clean_completion, list_models, resolve_first_model
 
@@ -36,12 +36,7 @@ DEFAULT_SYSTEM = (
     "explanations, no refusals."
 )
 
-NODE_ROOT = pack_root()
-USER_FILES_DIR = user_files_dir()
-PROMPT_ENHANCE_DIR = os.path.join(USER_FILES_DIR, "Prompt Enhance")
-
-
-def _parse_prompt_file(path, name_fallback):
+def _parse_prompt_file(path, name_fallback, folder):
     """Parse a prompt file. Optional '# Name' first line changes display name."""
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -57,22 +52,23 @@ def _parse_prompt_file(path, name_fallback):
             continue
         body.append(ln)
     system = "\n".join(body).strip()
-    rel = os.path.relpath(path, PROMPT_ENHANCE_DIR).replace("\\", "/")
+    rel = os.path.relpath(path, folder).replace("\\", "/")
     return {"name": name, "file": rel, "system": system}
 
 
 def _load_prompt_enhance_prompts(include_system=False):
     """Read *.md/*.txt system prompts from user-files/Prompt Enhance."""
     prompts = []
+    folder = user_folder("prompt_enhance")
     try:
-        if os.path.isdir(PROMPT_ENHANCE_DIR):
-            for root, _, files in os.walk(PROMPT_ENHANCE_DIR):
+        if os.path.isdir(folder):
+            for root, _, files in os.walk(folder):
                 for fn in sorted(files):
                     if not fn.lower().endswith((".md", ".txt")):
                         continue
                     path = os.path.join(root, fn)
                     stem = os.path.splitext(fn)[0]
-                    p = _parse_prompt_file(path, stem)
+                    p = _parse_prompt_file(path, stem, folder)
                     if not p:
                         continue
                     if not include_system:

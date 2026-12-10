@@ -2935,3 +2935,41 @@
   height: 100%;
   object-fit: contain;
 }
+
+.db-user-folder-settings {
+  width: 100%;
+}
+
+.db-user-folder-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 8px;
+}
+
+.db-user-folder-row > span {
+  flex-basis: 100%;
+}
+
+.db-user-folder-row .db-text-input {
+  flex: 1;
+  min-width: 12ch;
+}
+
+.db-user-folder-browser {
+  width: min(90vw, 640px);
+  background: var(--comfy-menu-bg, Canvas);
+  color: var(--input-text, CanvasText);
+}
+
+.db-user-folder-entries {
+  display: grid;
+  gap: 4px;
+  max-height: 40vh;
+  overflow: auto;
+}
+
+.db-user-folder-entries .db-lib-btn {
+  text-align: start;
+}

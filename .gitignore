@@ -19,6 +19,7 @@ web/previews/
 
 # User data directory (symlinks to external DirtyBirds-Playhouse_User)
 user_files
+/.dirtybirds_user_folders/
 
 # Master wildcard configuration — local user data only
 master.yaml

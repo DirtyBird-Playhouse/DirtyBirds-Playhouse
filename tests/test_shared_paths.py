@@ -73,3 +73,33 @@ def test_final_fallback_is_the_marker_path(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "pack_root", lambda: str(tmp_path))
     # Neither a user-files marker nor a legacy user_files dir exists.
     assert paths.user_files_dir() == str(tmp_path / "user-files")
+
+
+def test_folder_choices_persist_independently_and_reset(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "pack_root", lambda: str(tmp_path))
+    (tmp_path / "user-files").write_text("user_files", encoding="utf-8")
+    defaults = tmp_path / "user_files"
+    custom = tmp_path / "My folders"
+    custom.mkdir()
+
+    assert paths.user_folder("wildcards") == str(defaults / "wildcards")
+    paths.set_user_folder("wildcards", str(custom))
+    paths.set_user_folder("prompts", str(custom))
+    assert paths.user_folder("wildcards") == str(custom)
+    assert paths.user_folder("prompts") == str(custom)
+    assert paths.user_folder("prompt_enhance") == str(defaults / "Prompt Enhance")
+
+    paths.set_user_folder("wildcards", None)
+    assert paths.user_folder("wildcards") == str(defaults / "wildcards")
+    assert paths.user_folder("prompts") == str(custom)
+
+
+def test_folder_choices_reject_unknown_or_unavailable_paths(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(paths, "pack_root", lambda: str(tmp_path))
+    with pytest.raises(ValueError):
+        paths.set_user_folder("unknown", str(tmp_path))
+    with pytest.raises(ValueError):
+        paths.set_user_folder("prompts", str(tmp_path / "missing"))
+    assert not (tmp_path / ".dirtybirds_user_folders").exists()

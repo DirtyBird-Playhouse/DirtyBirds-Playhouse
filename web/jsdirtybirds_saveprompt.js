@@ -33,11 +33,11 @@ function splitPromptPath(path) {
 }
 
 function joinPromptPath(folder, filename) {
-  const dir = (folder || "").trim().replace(/[\\\/]+$/, "");
+  const dir = (folder || "").trim();
   const name = (filename || "").trim();
   if (!dir) return name;
-  if (!name) return dir;
-  return dir + "\\" + name;
+  const separator = dir.includes("\\") || /^[A-Za-z]:/.test(dir) ? "\\" : "/";
+  return dir.replace(/[\\/]+$/, "") + separator + (name || "My_Prompts.txt");
 }
 
 function markdownPrompt(positive, negative, settings) {
@@ -287,7 +287,7 @@ app.registerExtension({
       const fileInput = makeInput();
       fileInput.type = "text";
       fileInput.className = "db-text-input";
-      fileInput.placeholder = "my_prompts.txt";
+      fileInput.placeholder = "My_Prompts.txt (User Folders default)";
       fileInput.value = initialPromptPath.filename;
       fileRow.append(fileLabel, fileInput);
 

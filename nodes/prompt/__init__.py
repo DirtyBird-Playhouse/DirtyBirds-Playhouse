@@ -14,6 +14,7 @@ from .utils.wildcard_engine import (
     load_wildcard_dict,
     process,
     resolve,
+    wildcard_directory,
 )
 from .cycler import append_positive, cycle_text
 
@@ -192,6 +193,7 @@ class DirtyBirdsPrompt:
             wildcard_step,
             kwargs.get("cycler_text", ""),
             kwargs.get("cycler_overlay_chars", 0),
+            wildcard_directory(),
         )
 
     def process(

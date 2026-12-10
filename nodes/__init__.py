@@ -58,4 +58,9 @@ try:
 except Exception as exc:  # noqa: BLE001
     logger.warning("[DirtyBirds] folders route registration failed: %s", exc)
 
+try:
+    from . import user_folder_routes  # noqa: F401
+except Exception as exc:  # noqa: BLE001
+    logger.warning("[DirtyBirds] User Folders route registration failed: %s", exc)
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]

@@ -8,6 +8,7 @@ so this is safe to load early and unit-test in isolation.
 
 import os
 import logging
+from tempfile import NamedTemporaryFile
 
 logger = logging.getLogger(__name__)
 
@@ -51,3 +52,54 @@ def user_files_dir():
     # Compatibility with older installs that used an underscore directory.
     legacy = os.path.join(root, "user_files")
     return legacy if os.path.isdir(legacy) else marker
+
+
+USER_FOLDER_NAMES = {
+    "wildcards": "wildcards",
+    "prompts": "prompts",
+    "prompt_enhance": "Prompt Enhance",
+}
+
+
+def _folder_settings_file(key):
+    if key not in USER_FOLDER_NAMES:
+        raise ValueError("Unknown DirtyBirds folder.")
+    return os.path.join(pack_root(), ".dirtybirds_user_folders", key)
+
+
+def user_folder(key):
+    try:
+        with open(_folder_settings_file(key), encoding="utf-8") as handle:
+            value = handle.read().strip()
+            if os.path.isabs(value):
+                return value
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        logger.warning("[DirtyBirds] Could not read user folder %s: %s", key, error)
+    return os.path.join(user_files_dir(), USER_FOLDER_NAMES[key])
+
+
+def set_user_folder(key, path):
+    settings_file = _folder_settings_file(key)
+    if path is None:
+        try:
+            os.unlink(settings_file)
+        except FileNotFoundError:
+            pass
+        return
+    if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isdir(path):
+        raise ValueError("Choose an existing absolute folder path.")
+
+    directory = os.path.dirname(settings_file)
+    os.makedirs(directory, exist_ok=True)
+    pending = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
+            pending = handle.name
+            handle.write(os.path.normpath(path) + "\n")
+        os.replace(pending, settings_file)
+        pending = None
+    finally:
+        if pending:
+            os.unlink(pending)
