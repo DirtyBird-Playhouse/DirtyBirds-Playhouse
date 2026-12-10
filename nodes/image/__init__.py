@@ -166,8 +166,8 @@ class DirtyBirdsLoadImage:
             },
         }
 
-    RETURN_TYPES = (PIPE_TYPE,)
-    RETURN_NAMES = ("db_pipe",)
+    RETURN_TYPES = (PIPE_TYPE, "IMAGE", "STRING")
+    RETURN_NAMES = ("db_pipe", "image", "caption")
     FUNCTION = "load"
     CATEGORY = "DirtyBirds"
 
@@ -215,7 +215,8 @@ class DirtyBirdsLoadImage:
         # partial pipe that can replace model/conditioning data downstream.
         has_source = bool(str(image_url or "").strip() or image)
         if not has_source:
-            return (dict(db_pipe or {}),)
+            pipe = dict(db_pipe or {})
+            return (pipe, pipe.get("images"), "")
 
         img = _open_source(image, image_url)
         original_longest = max(img.size)
@@ -321,7 +322,17 @@ class DirtyBirdsLoadImage:
             caption=all_captions,
             all_captions=all_captions,
         )
-        return (pipe,)
+        if mode == "single" and caption.strip():
+            settings = dict(pipe.get("loader_settings") or {})
+            settings["positive"] = caption
+            pipe["loader_settings"] = settings
+            pipe["db_caption_positive"] = caption
+            clip = pipe.get("clip")
+            if clip is not None and pipe.get("positive") is not None:
+                tokens = clip.tokenize(caption)
+                conditioning, pooled = clip.encode_from_tokens(tokens, return_pooled=True)
+                pipe["positive"] = [[conditioning, {"pooled_output": pooled}]]
+        return (pipe, out_image, all_captions)
 
     @classmethod
     def IS_CHANGED(

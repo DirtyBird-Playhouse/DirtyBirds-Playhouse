@@ -68,17 +68,12 @@ app.registerExtension({
     // The stock Load Image renderer paints node.imgs into unused canvas space.
     // This node owns its preview inside the DOM panel, so suppress that second,
     // blurry canvas copy while retaining node.imgs for other DirtyBirds tools.
+    // Never temporarily clear reactive preview state during a canvas draw:
+    // even restoring it can schedule another render on every frame.
     const origDrawBackground = nodeType.prototype.onDrawBackground;
     nodeType.prototype.onDrawBackground = function () {
       if (!this._dbOwnsImagePreview)
         return origDrawBackground?.apply(this, arguments);
-      const imgs = this.imgs;
-      this.imgs = undefined;
-      try {
-        return origDrawBackground?.apply(this, arguments);
-      } finally {
-        this.imgs = imgs;
-      }
     };
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;

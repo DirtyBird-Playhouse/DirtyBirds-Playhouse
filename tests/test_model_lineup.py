@@ -60,3 +60,37 @@ def test_lineup_requires_a_checkpoint():
 def test_lineup_declares_its_checkpoint_pipes_as_a_comfyui_list_output():
     Lineup = lineup_class(object)
     assert Lineup.OUTPUT_IS_LIST == (True,)
+
+
+def test_two_checkpoint_lineup_survives_downstream_production_setup():
+    from test_pipe_chain import loader_class
+
+    loaded = {}
+
+    class LineupLoader:
+        def process(self, workflow, ckpt_name, **kwargs):
+            return {"result": ({**kwargs["db_pipe"], "loader_settings": {}},)}
+
+    source = {"seed": 123, "loader_settings": {"positive": "portrait"}}
+    pipes, = lineup_class(LineupLoader)().build(
+        source, 2, checkpoint_1="one.safetensors", checkpoint_2="two.safetensors"
+    )
+    assert [p["db_lineup_checkpoint"] for p in pipes] == ["one.safetensors", "two.safetensors"]
+    assert "db_lineup_checkpoint" not in source
+
+    Loader = loader_class()
+    scope = Loader.process.__globals__
+    original_cached = scope["_cache_get"]
+    for name in ("one.safetensors", "two.safetensors"):
+        model, clip, vae = original_cached(None, None)
+        loaded[name] = (model, clip, vae)
+    scope["folder_paths"].get_full_path = lambda category, name: name
+    scope["_cache_get"] = lambda cache, path: loaded[path]
+    outputs = [Loader().process(
+        "Text2Image", "ignored-dropdown.safetensors", dimension="tiny", db_pipe=p
+    )["result"][0] for p in pipes]
+    assert [p["loader_settings"]["ckpt_name"] for p in outputs] == list(loaded)
+    assert outputs[0]["model"] is loaded["one.safetensors"][0]
+    assert outputs[1]["model"] is loaded["two.safetensors"][0]
+    assert outputs[0]["model"] is not outputs[1]["model"]
+    assert [p["cycler_line"] for p in outputs] == list(loaded)

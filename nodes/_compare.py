@@ -118,3 +118,62 @@ def compare_preview(before, after, caption="", full_size=False):
         # opened only on demand, without retaining another tensor in memory.
         result["db_compare_full"] = save_preview(after, max_edge=None) or []
     return result
+
+
+def stage_previews(preview, snapshots, enabled=None):
+    """Attach per-stage pairs, reusing files shared by adjacent stages."""
+    images = iter(snapshots.items())
+    _, original = next(images)
+    final = next(reversed(snapshots.values()))
+    if preview is None:
+        # With every stage bypassed, all five comparisons share one image.
+        if original is not final:
+            return None
+        original_inline = save_preview(original)
+        if not original_inline:
+            return None
+        preview = {
+            BEFORE_KEY: original_inline,
+            AFTER_KEY: original_inline,
+            CAPTION_KEY: [resolution(original)],
+        }
+    if not preview.get(BEFORE_KEY) or not preview.get(AFTER_KEY):
+        return preview
+
+    def full_size(image, inline, saved=None):
+        if max(image.shape[1:3]) <= PREVIEW_MAX_EDGE:
+            return inline
+        return saved or save_preview(image, max_edge=None) or inline
+
+    original_inline = preview[BEFORE_KEY]
+    final_inline = preview[AFTER_KEY]
+    original_full = full_size(original, original_inline)
+    final_full = original_full if original is final else full_size(
+        final, final_inline, preview.get("db_compare_full")
+    )
+    preview["db_compare_full"] = final_full
+    preview["db_compare_full_before"] = original_full
+    cache = {id(original): (original_inline, original_full), id(final): (final_inline, final_full)}
+
+    def files(image):
+        key = id(image)
+        if key not in cache:
+            inline = save_preview(image) or []
+            cache[key] = (inline, full_size(image, inline) if inline else [])
+        return cache[key]
+
+    stages = {}
+    previous = original
+    for name, image in images:
+        before, full_before = files(previous)
+        after, full_after = files(image)
+        if before and after:
+            stages[name] = {
+                "before": before, "after": after,
+                "fullBefore": full_before, "fullAfter": full_after,
+                "unchanged": image is previous,
+                "enabled": enabled is None or bool(enabled[name]),
+            }
+        previous = image
+    preview["db_compare_stages"] = [stages]
+    return preview

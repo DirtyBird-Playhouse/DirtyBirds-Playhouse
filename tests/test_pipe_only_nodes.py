@@ -39,23 +39,25 @@ def test_sampler_returns_matching_images_and_latents_in_one_pipe(batch_mode):
     assert len(source["samples"]["samples"]) == 1
 
 
-def test_finish_reads_and_returns_only_the_pipe_with_preview_intact():
+def test_finish_returns_pipe_and_image_with_preview_intact():
     preview_calls = []
     def preview(before, after, caption, **kwargs):
         preview_calls.append((before, after))
         return {"db_compare_before": ["before"], "db_compare_after": ["after"]}
     cls = node_class("nodes/finish/__init__.py", "DirtyBirdsFinish",
-        UPSCALE_OFF="None", FACE_RESTORE_OFF="Off", SHARPEN_OFF=0,
-        copy=copy, upscale_image=lambda image, *_: image + 0.2,
-        sharpen_image=lambda image, *args, **kwargs: image,
-        _upscale_ratio=lambda *_: 1, compare_preview=preview,
+        FACE_RESTORE_OFF="Off", SHARPEN_DEFAULT=0.15, copy=copy,
+        sharpen_image=lambda image, strength: image + 0.2,
+        compare_preview=preview, stage_previews=lambda preview, *_: preview,
         _summarize=lambda *args: "synthetic")
     image = torch.zeros(1, 8, 8, 3)
     source = {"images": image, "loader_settings": {"positive": "kept"}}
-    result = cls().finish(db_pipe=source)
-    assert len(result["result"]) == 1
-    pipe = result["result"][0]
-    assert torch.allclose(pipe["images"], image + 0.2)
+    result = cls().finish(
+        db_pipe=source, clarity_enabled=False, deconvolution_enabled=False,
+        face_restore_enabled=False,
+    )
+    pipe, finished = result["result"]
+    assert pipe["images"] is finished
+    assert torch.allclose(finished, image + 0.2)
     assert preview_calls[0][0] is image
     assert preview_calls[0][1] is pipe["images"]
     assert source["images"] is image
@@ -100,11 +102,15 @@ def test_processing_nodes_expose_no_duplicate_component_sockets():
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
         returns = next(node.value for node in cls.body if isinstance(node, ast.Assign)
                        and any(isinstance(t, ast.Name) and t.id == "RETURN_TYPES" for t in node.targets))
-        assert len(returns.elts) == (0 if name == "saveprompt" else 2 if name == "sampler" else 1)
+        assert len(returns.elts) == {"saveprompt": 0, "image": 3, "sampler": 2, "finish": 2}.get(name, 1)
         method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "INPUT_TYPES")
         dictionary = next(n.value for n in ast.walk(method) if isinstance(n, ast.Return))
         for key, group in zip(dictionary.keys, dictionary.values):
             if isinstance(key, ast.Constant) and key.value == "optional":
                 names = [k.value for k in group.keys]
                 allowed = {"db_pipe", "pipe", "pos_embedding", "neg_embedding"} if name != "image" else set(names)
+                if name == "finish":
+                    allowed.add("image")
+                if name == "prompt":
+                    allowed.add("cycler_overlay_chars")
                 assert set(names) <= allowed, (name, names)

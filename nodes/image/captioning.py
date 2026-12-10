@@ -135,7 +135,11 @@ def _load_local_joycaption(model_name, quantization="4bit"):
     # and avoids the unsafe worker-thread storage access.
     os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
 
-    load_options = {"device_map": "auto", "low_cpu_mem_usage": True}
+    # Local captioning must never check the Hub or download missing files.
+    load_options = {
+        "device_map": "auto", "low_cpu_mem_usage": True,
+        "local_files_only": True,
+    }
     quantization = key[1]
     if quantization == "4bit":
         load_options["quantization_config"] = BitsAndBytesConfig(
@@ -149,10 +153,21 @@ def _load_local_joycaption(model_name, quantization="4bit"):
     else:
         load_options["torch_dtype"] = torch.bfloat16
 
-    _LOCAL_PROCESSOR = AutoProcessor.from_pretrained(key[0])
-    _LOCAL_MODEL = LlavaForConditionalGeneration.from_pretrained(
-        key[0], **load_options
-    )
+    try:
+        _LOCAL_PROCESSOR = AutoProcessor.from_pretrained(
+            key[0], local_files_only=True
+        )
+        _LOCAL_MODEL = LlavaForConditionalGeneration.from_pretrained(
+            key[0], **load_options
+        )
+    except OSError as error:
+        unload_local_joycaption()
+        raise RuntimeError(
+            f"Local JoyCaption could not load '{key[0]}' from local files. "
+            "Verify that the model and processor files are present in the "
+            "Hugging Face cache, or select a complete local model directory. "
+            "Network downloads are disabled for local captioning."
+        ) from error
     _LOCAL_MODEL.eval()
     _LOCAL_MODEL_KEY = key
     return _LOCAL_PROCESSOR, _LOCAL_MODEL

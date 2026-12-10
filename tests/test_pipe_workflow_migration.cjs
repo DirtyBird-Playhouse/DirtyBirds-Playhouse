@@ -14,7 +14,7 @@ function fixture() {
     [2, 'DirtyBirdsPrompt', ['concat_positive', 'concat_negative', 'db_pipe'], ['positive', 'negative', 'cycler_line', 'db_pipe']],
     [3, 'DirtyBirdsLoader', ['positive', 'negative', 'image', 'db_pipe'], ['db_pipe']],
     [74, 'DirtyBirdsSampler', ['pipe', 'cycler_line'], ['pipe', 'latent', 'image']],
-    [75, 'DirtyBirdsFinish', ['image', 'db_pipe'], ['db_pipe', 'image']],
+    [75, 'DirtyBirdsFinish', ['image', 'db_pipe'], ['db_pipe', 'image', 'caption']],
     [76, 'DirtyBirdsSavePrompt', ['images', 'positive', 'negative', 'pipe'], []],
     [99, 'ExternalPreview', ['image'], []]
   ].map(([id, type, inputs, outputs]) => ({
@@ -68,6 +68,27 @@ for (const format of ['tuple', 'object']) {
   migrate(graph);
   assert.equal(JSON.stringify(graph), once, 'migration is idempotent');
 }
+// Restore the input on pipe-only saves and preserve existing direct image links.
+for (const hasImageInput of [true, false]) {
+  const graph = fixture();
+  const finish = graph.nodes.find(node => node.id === 75);
+  if (hasImageInput) {
+    finish.inputs[0].link = 107;
+    graph.nodes.find(node => node.id === 1).outputs[0].links.push(107);
+    graph.links.push([107, 1, 0, 75, 0, "IMAGE"]);
+  } else {
+    finish.inputs.shift();
+    graph.links.find(link => link[0] === 104)[4] = 0;
+  }
+  migrate(graph);
+  assert.deepEqual(finish.inputs.map(slot => slot.name), ["db_pipe", "image"]);
+  assert.equal(finish.inputs[0].link, 104);
+  assert.equal(finish.inputs[1].link, hasImageInput ? 107 : null);
+  if (hasImageInput) assert.equal(graph.links.find(link => link[0] === 107)[4], 1);
+  const once = JSON.stringify(graph);
+  migrate(graph);
+  assert.equal(JSON.stringify(graph), once);
+}
 // Partially migrated: the slot arrays are current, but old link indices remain.
 const partial = fixture();
 partial.nodes[0].outputs = [partial.nodes[0].outputs[4]];
@@ -113,7 +134,7 @@ for (const format of ['tuple', 'object']) {
   if (format === 'object') duplicated.links = duplicated.links.map(([id, origin_id, origin_slot, target_id, target_slot, type]) =>
     ({ id, origin_id, origin_slot, target_id, target_slot, type }));
   migrate(duplicated);
-  assert.deepEqual(script.outputs.map(slot => slot.name), ['db_pipe']);
+  assert.deepEqual(script.outputs.map(slot => slot.name), type === 'DirtyBirdsLoadImage' ? ['db_pipe', 'image', 'caption'] : ['db_pipe']);
   assert.deepEqual(script.outputs[0].links.sort(), [originalLink, 107]);
   validate(duplicated);
   assert.equal(tuple(duplicated.links.find(link => tuple(link)[0] === 107))[2], 0);
@@ -122,7 +143,44 @@ for (const format of ['tuple', 'object']) {
   assert.equal(JSON.stringify(duplicated), once);
  }
 }
+// Preserve legacy Reference Room image consumers while keeping pipe first.
+for (const format of ['tuple', 'object']) {
+  const graph = fixture();
+  const reference = graph.nodes.find(node => node.id === 1);
+  reference.outputs[0].links.push(107);
+  graph.nodes.push({ id: 100, type: 'ExternalPreview', inputs: [{ name: 'image', link: 107 }], outputs: [] });
+  graph.links.push([107, 1, 0, 100, 0, 'IMAGE']);
+  if (format === 'object') graph.links = graph.links.map(([id, origin_id, origin_slot, target_id, target_slot, type]) =>
+    ({ id, origin_id, origin_slot, target_id, target_slot, type }));
+  migrate(graph);
+  validate(graph);
+  assert.deepEqual(reference.outputs.map(slot => slot.name), ['db_pipe', 'image', 'caption']);
+  assert.equal(tuple(graph.links.find(link => tuple(link)[0] === 107))[2], 1);
+  assert.deepEqual(reference.outputs[1].links, [107]);
+  const once = JSON.stringify(graph);
+  migrate(graph);
+  assert.equal(JSON.stringify(graph), once);
+}
 const surface = fs.readFileSync('web/jsdirtybirds_surface.js', 'utf8');
 assert.ok(surface.includes('beforeConfigureGraph(graphData)'));
 assert.ok(surface.includes('migratePipeWorkflow(graphData)'));
 console.log('PASS: legacy validation reproduced and repaired; tuple/object links, partial migration, subgraphs, settings, idempotence');
+
+for (const hasImageOutput of [true, false]) {
+  const graph = fixture();
+  const finish = graph.nodes.find(node => node.id === 75);
+  if (hasImageOutput) {
+    [finish.outputs[0], finish.outputs[1]] = [finish.outputs[1], finish.outputs[0]];
+    graph.links.find(link => link[0] === 105)[2] = 1;
+    finish.outputs[0].links.push(107);
+    graph.nodes.push({ id: 100, type: 'ExternalPreview', inputs: [{ name: 'image', link: 107 }], outputs: [] });
+    graph.links.push([107, 75, 0, 100, 0, 'IMAGE']);
+  } else {
+    finish.outputs = finish.outputs.slice(0, 1);
+  }
+  migrate(graph);
+  validate(graph);
+  assert.deepEqual(finish.outputs.map(slot => slot.name), ['db_pipe', 'image']);
+  assert.equal(graph.links.find(link => link[0] === 105)[2], 0);
+  if (hasImageOutput) assert.equal(graph.links.find(link => link[0] === 107)[2], 1);
+}

@@ -87,7 +87,7 @@ def test_custom_resize_uses_exact_latent_friendly_dimensions(monkeypatch):
     source = Image.new("RGB", (640, 360))
     monkeypatch.setattr(image_loader, "_open_source", lambda *_: source)
 
-    (pipe,) = image_loader.DirtyBirdsLoadImage().load(
+    (pipe, direct_image, caption) = image_loader.DirtyBirdsLoadImage().load(
         image="ignored",
         resize=True,
         resize_mode="custom",
@@ -100,6 +100,7 @@ def test_custom_resize_uses_exact_latent_friendly_dimensions(monkeypatch):
     # Outputs ride in the pipe; verify the resize via the image tensor
     # shape ([B, H, W, C]).
     assert tuple(image.shape[1:3]) == (600, 800)
+    assert direct_image is image
     assert pipe["images"] is image
     assert pipe["mask"] is _mask
     assert pipe["caption"] == _caption
@@ -129,8 +130,9 @@ def test_allow_upscale_is_an_additive_optional_input():
         "step": 0.05,
     }
     assert image_loader.DirtyBirdsLoadImage.RETURN_NAMES == (
-        "db_pipe",
+        "db_pipe", "image", "caption",
     )
+    assert image_loader.DirtyBirdsLoadImage.RETURN_TYPES[1:] == ("IMAGE", "STRING")
 
 
 def test_reference_room_is_optional_and_merges_only_image_fields(monkeypatch):
@@ -141,17 +143,37 @@ def test_reference_room_is_optional_and_merges_only_image_fields(monkeypatch):
     }
     node = image_loader.DirtyBirdsLoadImage()
 
-    (empty_result,) = node.load(image="", caption_mode="off", db_pipe=base)
+    (empty_result, empty_image, empty_caption) = node.load(image="", caption_mode="off", db_pipe=base)
+    assert empty_image is None
+    assert empty_caption == ""
     assert empty_result == base
     assert empty_result is not base
 
     monkeypatch.setattr(image_loader, "_open_source", lambda *_: Image.new("RGB", (16, 16)))
-    (merged,) = node.load(image="reference.png", sharpen="off", db_pipe=base)
+    (merged, direct_image, caption) = node.load(image="reference.png", sharpen="off", db_pipe=base)
+    assert direct_image is merged["images"]
     assert merged["model"] is base["model"]
     assert merged["positive"] == "positive"
     assert merged["loader_settings"] is base["loader_settings"]
     assert tuple(merged["images"].shape) == (1, 16, 16, 3)
     assert "images" not in base
+
+
+def test_reference_room_image_output_passes_through_without_a_source():
+    images = object()
+    source = {"images": images, "caption": "kept"}
+    pipe, direct_image, caption = image_loader.DirtyBirdsLoadImage().load(db_pipe=source)
+    assert direct_image is images
+    assert caption == ""
+    assert pipe is not source
+    assert pipe == source
+
+
+def test_reference_room_empty_pipe_has_no_manufactured_image():
+    pipe, image, caption = image_loader.DirtyBirdsLoadImage().load()
+    assert pipe == {}
+    assert image is None
+    assert caption == ""
 
 
 def test_reference_room_allows_empty_source_only_when_captioning_is_off():
@@ -242,8 +264,19 @@ def test_image_loader_passes_assembled_style_prompt_to_caption_backend(monkeypat
     monkeypatch.setattr(image_loader, "_open_source", lambda *_: source)
     monkeypatch.setattr(captioning, "caption_image_local", fake_caption)
 
+    clip = SimpleNamespace(
+        tokenize=lambda text: ["tokens", text],
+        encode_from_tokens=lambda tokens, *, return_pooled: (tokens, "pooled"),
+    )
+    base = {
+        "loader_settings": {"positive": "old", "negative": "keep"},
+        "positive": "old conditioning",
+        "negative": "negative conditioning",
+        "clip": clip,
+    }
     result = image_loader.DirtyBirdsLoadImage().load(
         image="ignored",
+        db_pipe=base,
         caption_mode="single",
         caption_provider="joycaption_local",
         caption_prompt_type="danbooru",
@@ -256,8 +289,12 @@ def test_image_loader_passes_assembled_style_prompt_to_caption_backend(monkeypat
     )
     assert "Include information about clothing." in seen["prompt"]
     assert "Include information about pose." in seen["prompt"]
-    assert result[0]["caption"] == "caption"
-    assert result[0]["caption"] == "caption"
+    assert result[0]["caption"] == result[2] == "caption"
+    assert result[0]["loader_settings"] == {"positive": "caption", "negative": "keep"}
+    assert result[0]["positive"] == [[["tokens", "caption"], {"pooled_output": "pooled"}]]
+    assert result[0]["negative"] == base["negative"]
+    assert base["loader_settings"]["positive"] == "old"
+    assert base["positive"] == "old conditioning"
 
 
 def test_caption_socket_returns_complete_batch_report(monkeypatch):
@@ -268,8 +305,8 @@ def test_caption_socket_returns_complete_batch_report(monkeypatch):
     result = image_loader.DirtyBirdsLoadImage().load(
         image="ignored", caption_mode="batch_folder", caption_provider="joycaption_local")
     expected = "first.png -> A red bird.\nsecond.png -> A blue bird."
-    assert result[0]["caption"] == expected
-    assert result[0]["caption"] == expected
+    assert result[0]["caption"] == result[2] == expected
+    assert result[1] is result[0]["images"]
 
 
 def test_disabled_caption_field_is_explicitly_excluded():

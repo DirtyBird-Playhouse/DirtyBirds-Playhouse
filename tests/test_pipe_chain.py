@@ -40,6 +40,7 @@ class Clip:
 
 def loader_class():
     return node_class("nodes/loader/__init__.py", "DirtyBirdsLoader",
+        _checkpoint_options=lambda: ["synthetic"],
         resolve_seed=lambda seed, mode: seed,
         folder_paths=SimpleNamespace(get_full_path=lambda *_: "synthetic",
                                      get_filename_list=lambda *_: ["synthetic"]),
@@ -77,6 +78,21 @@ def test_prompt_to_setup_preserves_images_mask_and_cycler_without_mutation():
         assert prepared["loader_settings"]["custom"] == "kept"
         assert prepared["samples"]["samples"].shape == (1, 3, 64, 64)
         assert pipe["images"] is image
+
+
+def test_single_caption_replaces_positive_prompt_through_script_and_setup():
+    incoming = {"db_caption_positive": "a reference caption"}
+    result = prompt_class()().process(
+        "portrait", "blur", reroll_each_run=False,
+        cycler_text="red", db_pipe=incoming,
+    )
+    assert result["ui"]["db_prompts_md"] == ["a reference caption", "blur"]
+    pipe = result["result"][0][0]
+    prepared = loader_class()().process(
+        "Text2Image", "synthetic", dimension="tiny", db_pipe=pipe,
+    )["result"][0]
+    assert prepared["positive"][0][0] == "a reference caption"
+    assert prepared["negative"][0][0] == "blur"
 
 
 def test_text_to_image_pipe_needs_no_image_loader_and_legacy_overrides_work():

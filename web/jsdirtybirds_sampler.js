@@ -4,7 +4,7 @@
  * Styled to match the Loader: titled sections, flyout pickers, sliders.
  *   • The Method — Sampler | Scheduler (two columns w/ splitter), noise slider
  *     (CPU / CPU+GPU / GPU), steps, cfg.
- *   • Live sampling preview is owned by ComfyUI; selection uses a popup.
+ *   • Live sampling preview uses a fixed DOM panel; selection uses a popup.
  *   • Output — image-picking and cycler text-overlay behavior.
  */
 
@@ -24,9 +24,17 @@ import {
   makeFlyoutBtn as makeSharedFlyoutBtn,
   makeSlider as makeSharedSlider,
   openPickerModal,
+  makeLivePreview,
 } from "./db_shared.js";
 
 ensureStylesheet();
+
+api.addEventListener("dirtybirds-sampler-preview", ({ detail }) => {
+  if (!detail?.image) return;
+  const node = app.graph?.getNodeById(detail.node_id);
+  if ((node?.comfyClass || node?.type) !== "DirtyBirdsSampler") return;
+  node._dbLivePreview?.update(detail.image);
+});
 
 const NOISE_MODES = ["cpu", "both", "gpu"];
 const NOISE_LABELS = { cpu: "CPU", both: "Both", gpu: "GPU" };
@@ -276,10 +284,10 @@ app.registerExtension({
     nodeType.prototype.onExecuted = function (message) {
       onExecuted?.apply(this, arguments);
       this._dbEndPick?.();
-      // Live preview remains under ComfyUI's control; no result gallery is built.
+      // Retain the last DOM preview without touching native image state.
     };
 
-    // ComfyUI owns the live sampling preview; this extension builds no output gallery.
+    // No canvas drawing overrides or native preview-state mutations.
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
@@ -573,7 +581,22 @@ app.registerExtension({
       });
       widthEls.push(pickTimeout.row);
 
-      // The popup is the only selection UI. No inline image/result widgets.
+      const livePreview = makeLivePreview();
+      node._dbLivePreview = livePreview;
+      node.addDOMWidget("db_live_preview", "customhtml", livePreview.el, {
+        serialize: false,
+        height: reserveHeight(198),
+        getMinHeight: () => reserveHeight(198),
+      });
+      widthEls.push(livePreview.el);
+      const originalRemoved = node.onRemoved;
+      node.onRemoved = function () {
+        livePreview.dispose();
+        delete this._dbLivePreview;
+        return originalRemoved?.apply(this, arguments);
+      };
+
+      // The popup is the only selection UI; live preview is display-only.
       node._dbSel = new Set();
       node._dbImages = [];
       node._dbStartPick = (token, images) => {
@@ -617,8 +640,8 @@ app.registerExtension({
           cfg.paint();
           pickTimeout.paint();
           // Workflows persist the node's previous expanded preview height. Once
-          // the empty UI has been rebuilt, collapse back to its natural widget
-          // height; live preview rendering remains under ComfyUI control.
+          // the UI has been rebuilt, collapse back to its natural widget
+          // height, including the fixed live-preview panel.
           if (
             !node._dbImages?.length &&
             !node.imgs?.length &&

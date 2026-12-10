@@ -98,6 +98,8 @@ class DirtyBirdsModelLineup:
             # text-overlay mode.  It also makes the ordered picker entries
             # self-describing without affecting either prompt.
             pipe["cycler_line"] = name
+            # A downstream Production Setup must retain this lineup selection.
+            pipe["db_lineup_checkpoint"] = name
             rebuilt.append(pipe)
         return (rebuilt,)
 

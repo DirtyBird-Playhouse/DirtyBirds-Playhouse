@@ -3,7 +3,7 @@ DirtyBirds Playhouse — KSampler node.
 
 Samples from a DIRTYBIRDS_PIPE containing model, conditioning, latent, seed, and denoise.
 Provides configurable sampler, scheduler, steps, CFG, and noise placement (GPU/CPU).
-Outputs latent + decoded image with live preview in the node.
+Outputs latent + decoded image with a dedicated live preview panel.
 """
 
 import time
@@ -24,6 +24,7 @@ from .text_overlay import add_text_overlay, should_bypass_picker
 from .batch_collation import collate_spatial_batch
 from .cycler_comparison import lock_comparison_inputs
 from .pick_state import PickState as _PickState
+from .live_preview import make_preview_callback
 from .._pipe_type import PIPE_INPUT, PIPE_TYPE
 from comfy.model_management import (
     InterruptProcessingException,
@@ -189,6 +190,7 @@ class DirtyBirdsSampler:
         noise_mode,
         cycler_line,
         overlay_enabled,
+        preview_node_id=None,
     ):
         """Sample and decode a single pipe. Returns (latent_dict, samples, image)."""
         model = pipe["model"]
@@ -215,8 +217,12 @@ class DirtyBirdsSampler:
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
         def _run(noise):
-            # Fresh callback per pass so the live preview tracks each run.
-            callback = latent_preview.prepare_callback(model, steps)
+            callback = make_preview_callback(
+                latent_preview.get_previewer(model.load_device, model.model.latent_format),
+                comfy.utils.ProgressBar(steps),
+                PromptServer.instance.send_sync,
+                preview_node_id,
+            )
             return comfy.sample.sample(
                 model,
                 noise,
@@ -321,6 +327,7 @@ class DirtyBirdsSampler:
                 noise_mode,
                 cycler_text,
                 overlay_enabled,
+                unique_id,
             )
             if first_latent is None:
                 first_latent = latent

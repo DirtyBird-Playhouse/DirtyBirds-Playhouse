@@ -727,7 +727,7 @@ def test_image_loader_captioning_uses_shared_controls_and_supports_batch():
     assert "const captionModes = [\"off\", \"single\", \"batch_folder\"]" in frontend
     assert "makeInput()" in frontend
     assert "makeTextarea()" in frontend
-    assert 'RETURN_NAMES = ("db_pipe",)' in backend
+    assert 'RETURN_NAMES = ("db_pipe", "image", "caption")' in backend
     assert "run_caption_directory(" in backend
     assert 'sidecar = os.path.splitext(path)[0] + ".txt"' in captioning
     assert 'NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1"' in captioning
@@ -748,7 +748,7 @@ def test_image_loader_captioning_uses_shared_controls_and_supports_batch():
     assert "w.draw = () => {}" in shared
 
 
-def test_prompt_enhance_is_a_plain_text_in_text_out_node():
+def test_prompt_enhance_exposes_text_and_pipe_outputs():
     backend = read_source(ROOT / "nodes" / "prompt_enhance" / "__init__.py")
     frontend = read_source(ROOT / "web" / "jsdirtybirds_prompt_enhance.js")
 
@@ -756,9 +756,9 @@ def test_prompt_enhance_is_a_plain_text_in_text_out_node():
     assert "The Muse · LLM Prompt Writer" not in backend
     # A real STRING input and output, wired through the graph like any node.
     assert '"text_in": ("STRING"' in backend
-    assert 'RETURN_TYPES = ("STRING",)' in backend
-    assert 'RETURN_NAMES = ("text",)' in backend
-    assert '"result": (pos_out,)' in backend
+    assert 'RETURN_TYPES = ("STRING", PIPE_TYPE)' in backend
+    assert 'RETURN_NAMES = ("text", "db_pipe")' in backend
+    assert '"result": outputs(pos_out, neg_out)' in backend
 
     assert 'makeSectionLabel("Prompt Enhance")' in frontend
     assert 'makeSectionLabel("Enhancement Instructions")' in frontend

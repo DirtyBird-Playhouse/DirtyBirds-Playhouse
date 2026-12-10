@@ -5,7 +5,7 @@ class Element {
   constructor(tag) {
     this.tag = tag; this.style = {}; this.children = []; this.listeners = {};
     this.attributes = {}; this.classes = new Set();
-    this.classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
+    this.classList = { add: name => this.classes.add(name), toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
   }
   append(...children) { this.children.push(...children); }
   setAttribute(key, value) { this.attributes[key] = value; }
@@ -171,3 +171,107 @@ assert.equal(revealed, 1);
 assert.equal(save.includes('_dbSavePaintImages'), false);
 assert.equal(save.includes('onDrawBackground'), false, 'no preview mutations during canvas draws');
 console.log('PASS: divider positions, reset, empty preview, graph isolation, prompt-only saved output');
+
+const clickHost = new Element('div');
+const clickNode = { setDirtyCanvas() {} };
+const [, clickPreview] = installComparePreview(clickNode, 'db_finish', clickHost, 296, true);
+const [clickBefore, clickAfter, clickDivider, clickLabels, clickControl] = clickPreview.children;
+assert.equal(clickControl.tag, 'button');
+assert.equal(clickDivider.style.display, 'none');
+assert.equal(clickControl.disabled, true);
+clickNode._dbComparePreview([{filename:'original'}], [{filename:'final'}], '', [{filename:'full'}]);
+assert.equal(clickControl.disabled, false);
+assert.equal(clickBefore.style.visibility, 'hidden', 'start with After');
+assert.equal(clickAfter.style.visibility, 'visible');
+function compareClick(detail, shiftKey = false) {
+  clickControl.dispatchEvent({ type: 'click', detail, shiftKey, preventDefault() {}, stopPropagation() {} });
+}
+compareClick(1);
+assert.equal(clickBefore.style.visibility, 'visible');
+assert.equal(clickAfter.style.visibility, 'hidden');
+assert.equal(clickLabels.children[0].style.visibility, 'visible');
+assert.equal(clickControl.attributes['aria-pressed'], 'false');
+compareClick(0);
+assert.equal(clickAfter.style.visibility, 'visible', 'keyboard activation also switches');
+compareClick(1, true);
+assert.equal(clickAfter.style.visibility, 'visible', 'panning does not switch images');
+fullSizeOpened.length = 0;
+compareClick(2);
+assert.deepEqual(fullSizeOpened, [{filename:'full'}]);
+clickNode._dbComparePreview();
+assert.equal(clickControl.disabled, true);
+console.log('PASS: Final Touch click comparison, keyboard activation and full-size shortcut');
+
+fullSizeOpened.length = 0;
+clickNode._dbComparePreview([{filename:'original'}], [{filename:'final'}], '',
+  [{filename:'full-after'}], [{filename:'full-before'}]);
+compareClick(1);
+assert.equal(clickBefore.style.visibility, 'visible');
+compareClick(1);
+compareClick(2);
+assert.deepEqual(fullSizeOpened, [{filename:'full-before'}],
+  'double-click opens the image that was visible when the gesture began');
+
+const finishSource = fs.readFileSync('web/jsdirtybirds_finish.js', 'utf8')
+  .replace(/\r/g, '').replace(/^import [\s\S]*?;\n/gm, '').replace(/^export /gm, '');
+let extension;
+const pairViews = [];
+const titleControls = [];
+const finishGlobals = {
+  app: { registerExtension(value) { extension = value; } },
+  document, DB_COLOR: '', DB_BGCOLOR: '',
+  ensureStylesheet() {}, installCompareExecuted() {},
+  hideWidget() {}, reserveHeight: value => value, nodeInnerW: () => 400,
+  makeButton: () => new Element('button'),
+  makeSelect: () => new Element('select'),
+  makeSlider: () => ({ row: new Element('input') }),
+  makeCollapsibleSectionLabel(title, { onChange }) {
+    const label = new Element('label');
+    label.textContent = title;
+    titleControls.push({ title, onChange });
+    return { label, setExpanded() {} };
+  },
+  makeCompareView(height, clickToCompare) {
+    const view = makeCompareView(height, clickToCompare);
+    pairViews.push(view);
+    return view;
+  },
+  openDefaultImage() {}, viewURL: image => image.filename,
+};
+new Function(...Object.keys(finishGlobals), finishSource)(...Object.values(finishGlobals));
+class FinishNode {
+  constructor() { this.size = [400, 650]; }
+  addDOMWidget(_name, _type, element) { this.panel = element; return {}; }
+  setSize(size) { this.size = size; }
+}
+const keys = ['clarity_enabled', 'deconvolution_enabled', 'face_restore_enabled', 'sharpen_enabled'];
+const fields = ['ClarityRadius', 'ClarityOffset', 'ClarityStrength', 'ClarityBlendMode',
+  'ClarityBlendIfDark', 'ClarityBlendIfLight', 'ClarityDarkIntensity', 'ClarityLightIntensity',
+  'deconvolution_strength', 'deconvolution_radius', 'deconvolution_iterations',
+  'face_restore', 'face_restore_strength', 'codeformer_fidelity', 'sharpen'];
+const required = Object.fromEntries(fields.map(name => [name, ['FLOAT', { min: 0, max: 1, step: 0.1 }]]));
+extension.beforeRegisterNodeDef(FinishNode, { name: 'DirtyBirdsFinish', input: { required } });
+const finish = new FinishNode();
+finish.onNodeCreated();
+const previewSections = finish.panel.children[0].children[2].children;
+assert.equal(pairViews.length, 4);
+assert.ok(previewSections.every(section => section.hidden));
+const stagePairs = Object.fromEntries(keys.map((key, index) => [key, {
+  before: [{ filename: 'stage-' + index }],
+  after: [{ filename: 'stage-' + (index + 1) }],
+  enabled: true,
+}]));
+finish._dbComparePreview(null, null, null, null, null, stagePairs);
+assert.ok(previewSections.every(section => !section.hidden));
+for (const [index, view] of pairViews.entries()) {
+  const [before, after] = view.el.children;
+  assert.equal(before.src, 'stage-' + index);
+  assert.equal(after.src, 'stage-' + (index + 1));
+}
+titleControls.find(control => control.title === 'Clarity FX (CRT) Preview').onChange(false);
+assert.equal(pairViews[0].el.hidden, true);
+assert.equal(pairViews[1].el.hidden, undefined);
+stagePairs.sharpen_enabled.enabled = false;
+finish._dbComparePreview(null, null, null, null, null, stagePairs);
+assert.deepEqual(previewSections.map(section => section.hidden), [false, false, false, true]);
+console.log('PASS: four independent stage previews with distinct image pairs and disabled-stage filtering');

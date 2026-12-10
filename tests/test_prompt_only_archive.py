@@ -29,7 +29,7 @@ class PromptOnlyArchiveTests(unittest.TestCase):
             should_bypass_picker=lambda *a: False,
             uuid=SimpleNamespace(uuid4=lambda: 'synthetic-token'))
         sampler._sample_one = lambda *a: ({'samples': 'generated'}, 'generated', image)
-        finish = load_class('finish', 'DirtyBirdsFinish')
+        finish = load_class('finish', 'DirtyBirdsFinish', SHARPEN_DEFAULT=0.15)
         archive = load_class('saveprompt', 'DirtyBirdsSavePrompt',
             folder_paths=SimpleNamespace(get_output_directory=lambda: 'unused'),
             generation_summary=lambda pipe: {}, summary_line=lambda summary: '')
@@ -46,7 +46,8 @@ class PromptOnlyArchiveTests(unittest.TestCase):
             self.assertNotIn('images', pipe)
             self.assertNotIn('samples', pipe)
             self.assertEqual(pipe['db_sampler_settings']['steps'], 1)
-            pipe = finish().finish(db_pipe=pipe)[0]
+            pipe, finished_image = finish().finish(db_pipe=pipe)
+            self.assertIsNone(finished_image)
             ui = archive().save(pipe=pipe)['ui']
             self.assertEqual(ui['db_prompts_md'], ['a moonlit garden', 'blur'])
             self.assertEqual(ui['db_saved_images'], [])

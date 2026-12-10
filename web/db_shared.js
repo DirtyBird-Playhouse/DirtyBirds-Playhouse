@@ -8,6 +8,44 @@
 
 import { api } from "../../../scripts/api.js";
 
+// Fixed geometry: image arrivals never resize nodes or invalidate the canvas.
+export function makeLivePreview() {
+  const el = document.createElement("div");
+  el.className = "db-live-preview";
+  const image = document.createElement("img");
+  image.alt = "Live sampling preview";
+  image.decoding = "async";
+  el.append(image);
+  let disposed = false;
+  let busy = false;
+  let pending = null;
+  const flush = () => {
+    if (disposed || busy || !pending) return;
+    const next = pending;
+    pending = null;
+    busy = true;
+    image.src = next;
+  };
+  image.onload = image.onerror = () => {
+    busy = false;
+    flush();
+  };
+  return {
+    el,
+    update(encoded) {
+      if (disposed) return;
+      pending = `data:image/jpeg;base64,${encoded}`;
+      flush();
+    },
+    dispose() {
+      disposed = true;
+      pending = null;
+      image.onload = image.onerror = null;
+      image.removeAttribute("src");
+    },
+  };
+}
+
 // ── Preview image URLs ────────────────────────────────────────────────────────
 // ComfyUI returns previews as {filename, subfolder, type}; this turns one into a
 // /view URL. api.apiURL prefixes the base path when ComfyUI is served under one.
@@ -39,11 +77,11 @@ export const DIRTYBIRDS_NODE_WIDTH = 360;
 // Removing node slots later can leave a saved link pointing past RETURN_TYPES.
 export function migratePipeWorkflow(workflow) {
   const retired = {
-    DirtyBirdsLoadImage: [[], ["image", "mask", "caption", "all_captions"]],
+    DirtyBirdsLoadImage: [[], ["mask", "all_captions"]],
     DirtyBirdsPrompt: [["concat_positive", "concat_negative"], ["positive", "negative", "cycler_text", "cycler_line"]],
     DirtyBirdsLoader: [["positive", "negative", "image", "lora_stack"], []],
     DirtyBirdsSampler: [["cycler_line"], ["latent"]],
-    DirtyBirdsFinish: [["image"], ["image"]],
+    DirtyBirdsFinish: [[], ["caption"]],
     DirtyBirdsSavePrompt: [["images", "positive", "negative"], []],
     DirtyBirdsInpaint: [["image", "mask"], ["image", "latent"]],
   };
@@ -74,6 +112,36 @@ export function migratePipeWorkflow(workflow) {
           kept.push(slot);
           return true;
         });
+        // Keep the pipe first while preserving legacy image links.
+        if (key === "outputs" && ["DirtyBirdsLoadImage", "DirtyBirdsFinish"].includes(node.type)) {
+          const rank = (slot) => ["db_pipe", "pipe"].includes(slot.name) ? 0 : slot.name === "image" ? 1 : 2;
+          const ordered = [...node.outputs].sort((a, b) => rank(a) - rank(b));
+          for (const [oldIndex, keptIndex] of map) {
+            map.set(oldIndex, ordered.indexOf(node.outputs[keptIndex]));
+          }
+          if (!ordered.some((slot) => slot.name === "image")) {
+            ordered.splice(1, 0, { name: "image", type: "IMAGE", links: null });
+            for (const [oldIndex, newIndex] of map) {
+              if (newIndex >= 1) map.set(oldIndex, newIndex + 1);
+            }
+          }
+          if (node.type === "DirtyBirdsLoadImage" && !ordered.some((slot) => slot.name === "caption")) {
+            ordered.push({ name: "caption", type: "STRING", links: null });
+          }
+          node.outputs = ordered;
+        }
+        if (key === "inputs" && node.type === "DirtyBirdsFinish") {
+          // Keep the pipe first and restore the IMAGE socket to pipe-only saves.
+          const imageIndex = node.inputs.findIndex((slot) => slot.name === "image");
+          if (imageIndex < 0) {
+            node.inputs.push({ name: "image", type: "IMAGE", link: null });
+          } else if (imageIndex === 0 && ["db_pipe", "pipe"].includes(node.inputs[1]?.name)) {
+            [node.inputs[0], node.inputs[1]] = [node.inputs[1], node.inputs[0]];
+            for (const [oldIndex, newIndex] of map) {
+              if (newIndex < 2) map.set(oldIndex, 1 - newIndex);
+            }
+          }
+        }
         maps.push(map);
       }
       mappings.set(String(node.id), { node, maps });
@@ -778,7 +846,7 @@ export function setWidgetHeight(widget, height) {
 
 // ── Before/After compare view ────────────────────────────────────────────────
 // Shared draggable before/after preview. Node modules supply images and captions.
-export function makeImageWipe(originalSrc, savedSrc) {
+export function makeImageWipe(originalSrc, savedSrc, clickToCompare = false) {
   const el = document.createElement("div");
   el.className = "db-image-wipe";
   const original = document.createElement("img");
@@ -796,30 +864,46 @@ export function makeImageWipe(originalSrc, savedSrc) {
   const right = document.createElement("span");
   right.textContent = "After";
   labels.append(left, right);
-  const slider = makeInput();
-  slider.type = "range";
-  slider.min = "0";
-  slider.max = "100";
-  slider.value = "50";
-  slider.className = "db-image-wipe-slider";
-  slider.setAttribute("aria-label", "Before and after image comparison");
+  const slider = clickToCompare ? null : makeInput();
+  const toggle = clickToCompare ? makeButton("", null, "db-image-wipe-toggle") : null;
+  const control = slider ?? toggle;
+  let showAfter = true;
+  if (slider) {
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "100";
+    slider.value = "50";
+    slider.className = "db-image-wipe-slider";
+    slider.setAttribute("aria-label", "Before and after image comparison");
+  } else {
+    divider.style.display = "none";
+    toggle.setAttribute("aria-label", "Show After");
+  }
   let zoom = 1, panX = 0, panY = 0, drag = null;
   const dimensions = () => {
     const rect = el.getBoundingClientRect();
     return { rect, width: el.clientWidth || rect.width, height: el.clientHeight || rect.height };
   };
   const paint = () => {
-    const value = Math.max(0, Math.min(100, Number(slider.value) || 0));
-    const width = zoom === 1 ? 1 : dimensions().width;
-    const boundary = zoom === 1 ? value : Math.max(0, Math.min(100,
-      (width * value / 100 - panX) / (width * zoom) * 100));
-    saved.style.clipPath = `inset(0 0 0 ${boundary}%)`;
+    if (slider) {
+      const value = Math.max(0, Math.min(100, Number(slider.value) || 0));
+      const width = zoom === 1 ? 1 : dimensions().width;
+      const boundary = zoom === 1 ? value : Math.max(0, Math.min(100,
+        (width * value / 100 - panX) / (width * zoom) * 100));
+      saved.style.clipPath = `inset(0 0 0 ${boundary}%)`;
+      divider.style.left = `${value}%`;
+      slider.setAttribute("aria-valuetext", `${value}% original`);
+    } else {
+      original.style.visibility = showAfter ? "hidden" : "visible";
+      saved.style.visibility = showAfter ? "visible" : "hidden";
+      left.style.visibility = showAfter ? "hidden" : "visible";
+      right.style.visibility = showAfter ? "visible" : "hidden";
+      toggle.setAttribute("aria-pressed", String(showAfter));
+    }
     for (const image of [original, saved]) {
       image.style.transformOrigin = "0 0";
       image.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
     }
-    divider.style.left = `${value}%`;
-    slider.setAttribute("aria-valuetext", `${value}% original`);
   };
   const resetView = () => { zoom = 1; panX = panY = 0; paint(); };
   el.addEventListener("wheel", (event) => {
@@ -855,23 +939,37 @@ export function makeImageWipe(originalSrc, savedSrc) {
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
     el.addEventListener(type, () => { drag = null; }, true);
   }
-  slider.addEventListener("keydown", (event) => {
+  control.addEventListener("keydown", (event) => {
     if (event.key === "0") { event.preventDefault(); resetView(); }
   });
-  slider.addEventListener("input", paint);
+  if (slider) slider.addEventListener("input", paint);
   for (const event of ["pointerdown", "pointermove", "pointerup", "keydown"]) {
-    slider.addEventListener(event, (e) => e.stopPropagation());
+    control.addEventListener(event, (e) => e.stopPropagation());
   }
-  el.append(original, saved, divider, labels, slider);
+  const resetPair = () => {
+    showAfter = true;
+    if (slider) slider.value = "50";
+    resetView();
+  };
+  toggle?.addEventListener("click", (event) => {
+    if (event.shiftKey || event.detail > 1) return;
+    showAfter = !showAfter;
+    paint();
+  });
+  el.append(original, saved, divider, labels, control);
   paint();
-  return { el, saved, original, slider, resetView };
+  return {
+    el, saved, original, slider, resetView, control, resetPair,
+    showingBefore: () => clickToCompare && !showAfter,
+  };
 }
 
-export function makeCompareView(height = 190) {
-  const wipe = makeImageWipe("", "");
-  const { el, original: before, saved: after, slider } = wipe;
+export function makeCompareView(height = 190, clickToCompare = false) {
+  const wipe = makeImageWipe("", "", clickToCompare);
+  const { el, original: before, saved: after, control } = wipe;
   el.className += " db-compare";
-  el.title = "Drag to compare Before and After; arrow keys adjust the divider";
+  const compareHint = clickToCompare ? "Click to switch between Before and After." : "Drag to compare.";
+  el.title = compareHint;
   el.style.height = `${height}px`;
   const caption = document.createElement("div");
   caption.className = "db-compare-caption";
@@ -889,19 +987,25 @@ export function makeCompareView(height = 190) {
   let beforeBatch = [], afterBatch = [], batchCaption = "", index = 0;
   let openFullSize = null;
   let openedBySecondClick = false;
+  let clickedBefore;
   const openSelectedImage = (event) => {
     event.preventDefault();
     event.stopPropagation();
-    if (afterBatch.length) openFullSize?.(index);
+    if (afterBatch.length) openFullSize?.(index, clickedBefore ?? wipe.showingBefore());
+    clickedBefore = undefined;
   };
-  // The native range input covers the image. Handle its actual click target
-  // rather than relying on a double-click bubbling out of that native control.
-  slider.addEventListener("click", (event) => {
+  // The overlay owns both comparison clicks and the full-size shortcut.
+  control.addEventListener("click", (event) => {
     event.stopPropagation();
+    if (clickToCompare && event.detail === 1 && !event.shiftKey) {
+      // The first click already flipped the preview. Open what it showed
+      // before the user began the double-click.
+      clickedBefore = !wipe.showingBefore();
+    }
     openedBySecondClick = event.detail === 2;
     if (openedBySecondClick) openSelectedImage(event);
   });
-  slider.addEventListener("dblclick", (event) => {
+  control.addEventListener("dblclick", (event) => {
     if (!openedBySecondClick) openSelectedImage(event);
     else {
       event.preventDefault();
@@ -911,6 +1015,7 @@ export function makeCompareView(height = 190) {
   });
   el.addEventListener("dblclick", openSelectedImage);
   const paintBatch = () => {
+    clickedBefore = undefined;
     const beforeSrc = beforeBatch.length === 1 ? beforeBatch[0] : beforeBatch[index];
     view.setPair(beforeSrc || "", afterBatch[index] || "");
     view.setCaption(afterBatch.length ? batchCaption : "Run to preview");
@@ -933,11 +1038,9 @@ export function makeCompareView(height = 190) {
         else img.removeAttribute("src");
         img.style.display = hasPair ? "block" : "none";
       }
-      slider.disabled = !hasPair;
+      control.disabled = !hasPair;
       el.classList.toggle("db-image-wipe-empty", !hasPair);
-      slider.value = "50";
-      wipe.resetView();
-      slider.dispatchEvent(new Event("input"));
+      wipe.resetPair();
     },
     setCaption(text) {
       caption.textContent = text || "";
@@ -948,7 +1051,7 @@ export function makeCompareView(height = 190) {
       batchCaption = text;
       openFullSize = onOpen;
       openedBySecondClick = false;
-      el.title = "Drag to compare. Scroll to zoom; Shift-drag or middle-drag to pan; press 0 to reset. Double-click opens the finished image.";
+      el.title = compareHint + " Scroll to zoom; Shift-drag or middle-drag to pan; press 0 to reset. Double-click opens the finished image.";
       index = 0;
       paintBatch();
     },
@@ -976,14 +1079,17 @@ const COMPARE_GRID_H = 162;
 // empty black box.
 //
 // Call once from onNodeCreated; pair it with installCompareExecuted below.
-export function installComparePreview(node, prefix, host = null, height = COMPARE_IMG_H) {
+export function installComparePreview(node, prefix, host = null, height = COMPARE_IMG_H, clickToCompare = false) {
   if (host) {
     const header = makeSectionLabel("Preview");
-    const compare = makeCompareView(height);
+    const compare = makeCompareView(height, clickToCompare);
     host.append(header, compare.el);
-    node._dbComparePreview = (before = [], after = [], caption = "", fullSize = []) => {
-      compare.setBatch(before.map(viewURL), after.map(viewURL), caption,
-        (index) => openDefaultImage(fullSize[index]));
+    node._dbComparePreview = (before = [], after = [], caption = "", fullSize = [], fullBefore = []) => {
+      compare.setBatch(before.map(viewURL), after.map(viewURL), caption, (index, showBefore) => {
+        const beforeIndex = before.length === 1 ? 0 : index;
+        const image = showBefore ? fullBefore[beforeIndex] ?? before[beforeIndex] : fullSize[index];
+        openDefaultImage(image);
+      });
       node.setDirtyCanvas?.(true, true);
     };
     node._dbComparePreview();
@@ -1053,6 +1159,8 @@ export function installCompareExecuted(nodeType) {
       message?.[COMPARE_KEYS.after],
       message?.[COMPARE_KEYS.caption]?.[0],
       message?.db_compare_full,
+      message?.db_compare_full_before,
+      message?.db_compare_stages?.[0],
     );
   };
 }

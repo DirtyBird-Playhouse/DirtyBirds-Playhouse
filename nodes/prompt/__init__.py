@@ -248,7 +248,11 @@ class DirtyBirdsPrompt:
             neg_out = (neg_out + ", " + cn) if neg_out else cn
 
         cycle_items = cycle_text(cycler_text)
-        positives = [append_positive(pos_out, item, separator=" ") for item in cycle_items]
+        caption_positive = (db_pipe or {}).get("db_caption_positive")
+        positives = [
+            caption_positive or append_positive(pos_out, item, separator=" ")
+            for item in cycle_items
+        ]
 
         # Log operational counts only — never the prompt text itself, which can
         # be sensitive and would otherwise land in the console/log files.

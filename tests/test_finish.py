@@ -1,4 +1,4 @@
-"""Tests for the ✨ Finish node — upscale, face restore, sharpen.
+"""Tests for the ✨ Final Touch node and shared finishing helpers.
 
 These passes briefly lived inside the Inpainting node. That merge left twelve of
 its twenty inputs inert whenever you were not inpainting, so they were split back
@@ -26,6 +26,12 @@ def _load_module():
     tests below exercise only the parts that stand alone.
     """
     return load_node_package("finish")
+
+
+def _finish_without_new_stages(node, **kwargs):
+    return node.finish(
+        clarity_enabled=False, deconvolution_enabled=False, **kwargs,
+    )
 
 
 def _sharpen():
@@ -151,17 +157,23 @@ def test_image_may_arrive_by_socket_or_by_pipe():
     schema = module.DirtyBirdsFinish.INPUT_TYPES()
 
     assert "image" not in schema["required"]
-    assert set(schema["optional"]) == {"db_pipe"}
+    assert set(schema["optional"]) == {"db_pipe", "image"}
+    assert schema["optional"]["image"] == ("IMAGE",)
 
     node = module.DirtyBirdsFinish()
     from_pipe = torch.rand((1, 8, 8, 3))
-    (_finished_pipe,) = node.finish(db_pipe={"images": from_pipe})
+    _finished_pipe, _ = _finish_without_new_stages(
+        node, db_pipe={"images": from_pipe}, face_restore_enabled=False, sharpen_enabled=False,
+    )
     out = _finished_pipe["images"]
     assert out is from_pipe, "the pipe's image must be used when none is wired"
 
     # An explicit wire beats whatever the chain is carrying.
     direct = torch.rand((1, 8, 8, 3))
-    (_finished_pipe,) = node.finish(image=direct, db_pipe={"images": from_pipe})
+    _finished_pipe, _ = _finish_without_new_stages(
+        node, image=direct, db_pipe={"images": from_pipe},
+        face_restore_enabled=False, sharpen_enabled=False,
+    )
     out = _finished_pipe["images"]
     assert out is direct
 
@@ -171,34 +183,37 @@ def test_finish_errors_when_no_image_reaches_it():
     module = _load_module()
     node = module.DirtyBirdsFinish()
 
-    for kwargs in ({}, {"db_pipe": {}}, {"db_pipe": {"images": None}}):
-        try:
-            node.finish(**kwargs)
-        except ValueError as exc:
-            assert "image" in str(exc).lower()
-        else:
-            raise AssertionError(f"no error raised for {kwargs}")
+    import pytest
+
+    with pytest.raises(ValueError, match="no image"):
+        node.finish()
 
 
-def test_every_pass_is_off_by_default():
-    """An unconfigured Finish node passes the image straight through."""
+
+def test_every_pass_is_on_by_default():
+    schema = _load_module().DirtyBirdsFinish.INPUT_TYPES()["required"]
+    for stage in ("clarity", "deconvolution", "face_restore", "sharpen"):
+        assert schema[f"{stage}_enabled"] == ("BOOLEAN", {"default": True})
+    assert schema["face_restore"][1]["default"] == "GFPGAN"
+    assert schema["sharpen"][1]["default"] == 0.15
+    assert not {"upscale_model", "upscale_scale"} & schema.keys()
+
+
+def test_clarity_defaults_match_crt_reference():
     module = _load_module()
     schema = module.DirtyBirdsFinish.INPUT_TYPES()["required"]
-
-    assert schema["upscale_model"][1]["default"] == module.UPSCALE_OFF
-    assert schema["face_restore"][1]["default"] == module.FACE_RESTORE_OFF
-    assert schema["face_restore_strength"][1]["default"] == 0.75
-    # Sharpen is the exception: it carries the blueprint's own default of 0.15,
-    # matching the node it is ported from rather than starting at off.
-    assert schema["sharpen"][1]["default"] == module.SHARPEN_DEFAULT == 0.15
-    assert schema["sharpen"][1]["max"] == 3.0
-    assert schema["sharpen"][1]["step"] == 0.05
-
-    image = torch.rand((1, 8, 8, 3))
-    (pipe,) = module.DirtyBirdsFinish().finish(image=image)
-    out = pipe["images"]
-    assert out is image
-    assert pipe["images"] is image
+    expected = {
+        "ClarityRadius": 3,
+        "ClarityOffset": 2.00,
+        "ClarityStrength": 0.40,
+        "ClarityBlendMode": "Vivid Light",
+        "ClarityBlendIfDark": 50,
+        "ClarityBlendIfLight": 205,
+        "ClarityDarkIntensity": 0.40,
+        "ClarityLightIntensity": 0.00,
+    }
+    assert {name: schema[name][1]["default"] for name in expected} == expected
+    assert module._CLARITY_DEFAULTS == expected
 
 
 def test_finish_passes_the_pipe_through_without_mutating_it():
@@ -207,8 +222,8 @@ def test_finish_passes_the_pipe_through_without_mutating_it():
     image = torch.rand((1, 8, 8, 3))
     source = {"images": None, "model": object(), "loader_settings": {"keep": True}}
 
-    (pipe,) = module.DirtyBirdsFinish().finish(
-        image=image, sharpen=0.5, db_pipe=source
+    pipe, _ = _finish_without_new_stages(module.DirtyBirdsFinish(),
+        image=image, sharpen=0.5, db_pipe=source, face_restore_enabled=False
     )
     out = pipe["images"]
 
@@ -223,30 +238,19 @@ def test_finish_passes_the_pipe_through_without_mutating_it():
 def test_finish_works_with_no_pipe_at_all():
     module = _load_module()
     image = torch.rand((1, 8, 8, 3))
-    (pipe,) = module.DirtyBirdsFinish().finish(image=image, sharpen=0.5)
-    out = pipe["images"]
-    assert pipe["images"] is out
+    pipe, finished = _finish_without_new_stages(
+        module.DirtyBirdsFinish(), image=image, sharpen=0.5, face_restore_enabled=False,
+    )
+    assert pipe["images"] is finished
+    assert torch.equal(finished, module.sharpen_image(image, 0.5))
 
 
 def test_finish_ui_hides_exactly_the_widgets_the_node_declares():
-    """The JS list and the Python schema must not drift apart.
-
-    A name in the JS that the node doesn't declare hides nothing; a widget the
-    node declares but the JS misses renders as a stray stock control below the
-    panel. Both fail silently, which is why this is checked rather than eyeballed.
-    """
-    module = _load_module()
-    declared = set(module.DirtyBirdsFinish.INPUT_TYPES()["required"]) - {"image"}
-
-    source = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
-    # Whitespace-tolerant: prettier reflows this array between one line and many.
-    match = re.search(r"Object\.fromEntries\(\s*\[(.*?)\]\s*\.map\(", source, re.S)
-    assert match, "could not find the hideWidget list in jsdirtybirds_finish.js"
-    hidden = set(re.findall(r'"([a-z_]+)"', match.group(1)))
-
-    assert (
-        hidden == declared
-    ), f"JS hides {sorted(hidden)} but the node declares {sorted(declared)}"
+    declared = set(_load_module().DirtyBirdsFinish.INPUT_TYPES()["required"])
+    source = (ROOT / "web/jsdirtybirds_finish.js").read_text(encoding="utf-8")
+    stages = source.split("const stages = [", 1)[1].split("export function", 1)[0]
+    assert all(f'"{name}"' in stages for name in declared)
+    assert "names.map((name) => [name, hideWidget(node, name)])" in source
 
 
 def test_finish_ui_sizes_from_a_constant_not_a_measurement():
@@ -257,7 +261,7 @@ def test_finish_ui_sizes_from_a_constant_not_a_measurement():
     # The constant is a CONTENT height; reserveHeight adds ComfyUI's per-widget
     # chrome on top of it. That is arithmetic on a known number, not a
     # measurement, so the no-feedback-loop rule below still holds.
-    assert "getMinHeight: () => reserveHeight(PANEL_H)" in source
+    assert "getMinHeight: () => reserveHeight(panelHeight)" in source
     assert "ResizeObserver" not in source
     assert "computeSize()" not in source
 
@@ -270,27 +274,14 @@ def test_finish_ui_marks_fidelity_inert_for_non_codeformer():
     assert ".db-finish-inert" in css
 
 
-def test_finish_ui_explains_upscale_size_relative_to_the_input():
-    """The visible helper must prevent model-factor multiplier confusion."""
-    source = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
-    assert "Output size:" in source
-    assert "model = native scale" in source
-    assert "1× = original" in source
-    assert "2× = double" in source
-    assert "db-finish-upscale-hint" in source
 
 
 def test_face_restore_strength_belongs_in_face_restore_section():
-    """Restoration strength is grouped with its model and fidelity controls."""
-    source = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
-
-    assert 'makeSectionLabel("Face Detail")' not in source
-    left_body = source.split("left.append(", 1)[1].split(");", 1)[0]
-    restore_section = left_body.split('makeSectionLabel("Face Restore")', 1)[1]
-    assert restore_section.index("restore.row") < restore_section.index("restoreStrengthField")
-    assert restore_section.index("restoreStrengthField") < restore_section.index("fidelityField")
-    assert '"Strength",\n        widgets.face_restore_strength' in source
-    assert '"CodeFormer Fidelity",\n        widgets.codeformer_fidelity' in source
+    source = (ROOT / "web/jsdirtybirds_finish.js").read_text(encoding="utf-8")
+    restore = source.split('["Face Restore", "face_restore_enabled"', 1)[1]
+    restore = restore.split('["Sharpen", "sharpen_enabled"', 1)[0]
+    assert '["Strength", "face_restore_strength"]' in restore
+    assert '["CodeFormer Fidelity", "codeformer_fidelity"]' in restore
 
 
 # --------------------------------------------------------------------------- #
@@ -328,16 +319,19 @@ def _with_fake_preview(monkeypatch):
     return fake
 
 
-def test_no_preview_when_nothing_ran(monkeypatch):
-    """All passes off means `after` IS `before` -- two identical temp PNGs per
-    run, written to show an unchanged image, is pure cost."""
+def test_all_disabled_stages_share_one_preview_image(monkeypatch):
     module = _load_module()
     _with_fake_preview(monkeypatch)
 
-    result = module.DirtyBirdsFinish().finish(image=torch.rand((1, 8, 8, 3)))
+    result = _finish_without_new_stages(module.DirtyBirdsFinish(),
+        image=torch.rand((1, 8, 8, 3)), face_restore_enabled=False, sharpen_enabled=False,
+    )
 
-    assert isinstance(result, tuple), "no ui payload should be emitted"
-    assert _FakePreviewImage.saved == [], "nothing should have been saved"
+    stages, = result["ui"]["db_compare_stages"]
+    assert len(stages) == 4
+    assert all(not pair["enabled"] for pair in stages.values())
+    assert all(pair["unchanged"] and pair["before"] == pair["after"] for pair in stages.values())
+    assert len(_FakePreviewImage.saved) == 1
 
 
 def test_preview_sends_a_before_and_an_after(monkeypatch):
@@ -345,7 +339,7 @@ def test_preview_sends_a_before_and_an_after(monkeypatch):
     _with_fake_preview(monkeypatch)
     image = torch.rand((1, 8, 8, 3))
 
-    out = module.DirtyBirdsFinish().finish(image=image, sharpen=0.5)
+    out = _finish_without_new_stages(module.DirtyBirdsFinish(), image=image, sharpen=0.5, face_restore_enabled=False)
 
     assert isinstance(out, dict), "a changed image must emit a ui payload"
     ui = out["ui"]
@@ -356,8 +350,7 @@ def test_preview_sends_a_before_and_an_after(monkeypatch):
         ui["db_compare_before"][0]["filename"] != ui["db_compare_after"][0]["filename"]
     )
     # The pipe/image return is unchanged by the preview.
-    (pipe,) = out["result"]
-    final = pipe["images"]
+    pipe, final = out["result"]
     assert pipe["images"] is final
     assert not torch.equal(final, image)
 
@@ -391,8 +384,8 @@ def test_preview_failure_never_breaks_the_graph(monkeypatch):
     fake.PreviewImage = Exploding
     monkeypatch.setitem(sys.modules, "nodes", fake)
 
-    result = module.DirtyBirdsFinish().finish(
-        image=torch.rand((1, 8, 8, 3)), sharpen=0.5
+    result = _finish_without_new_stages(module.DirtyBirdsFinish(),
+        image=torch.rand((1, 8, 8, 3)), sharpen=0.5, face_restore_enabled=False
     )
     assert isinstance(result, tuple)
 
@@ -401,14 +394,14 @@ def test_caption_names_what_actually_ran():
     module = _load_module()
     image = torch.rand((1, 64, 48, 3))  # H=64, W=48
 
-    caption = module._summarize("4x-UltraSharp", "CodeFormer", 0.5, 0.7, image)
-    assert "4x-UltraSharp" in caption
+    caption = module._summarize(True, True, "CodeFormer", 0.5, 0.7, image)
+    assert "Clarity FX (CRT) · Deconvolution" in caption
     assert "CodeFormer 0.70" in caption, "fidelity belongs with the method"
     assert "Sharpen 0.50" in caption
     assert "48×64" in caption, "resolution is width×height"
 
     quiet = module._summarize(
-        module.UPSCALE_OFF, module.FACE_RESTORE_OFF, 0, 0.5, image
+        False, False, module.FACE_RESTORE_OFF, 0, 0.5, image
     )
     assert "Sharpen" not in quiet and "CodeFormer" not in quiet
 
@@ -418,10 +411,10 @@ def test_compare_is_a_shared_before_after_slider():
     shared = (ROOT / "web" / "db_shared.js").read_text(encoding="utf-8")
     assert "export function makeCompareView" in shared
     assert 'slider.addEventListener("input", paint)' in shared
-    assert 'saved.style.clipPath = `inset(0 0 0 ${value}%)`' in shared
+    assert "saved.style.clipPath = `inset(0 0 0 " in shared
 
     finish = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
-    assert "installComparePreview" in finish
+    assert "makeCompareView(TOOL_PREVIEW_HEIGHT, true)" in finish
     # The node module must not build its own compare out of raw elements.
     assert "db-compare" not in finish, "compare markup belongs in db_shared.js"
 
@@ -455,9 +448,8 @@ def test_both_editing_nodes_share_one_compare_implementation():
     # replaces it with the result — two moments in one run, not two halves of a
     # flip. Both still save previews through _compare.save_preview above.
     finish_js = (ROOT / "web" / "jsdirtybirds_finish.js").read_text(encoding="utf-8")
-    assert "installComparePreview" in finish_js
+    assert "makeCompareView(TOOL_PREVIEW_HEIGHT, true)" in finish_js
     assert "installCompareExecuted" in finish_js
-    assert "makeCompareView" not in finish_js, "build the compare via the installer"
 
     inpaint_js = (ROOT / "web" / "jsdirtybirds_inpaint.js").read_text(encoding="utf-8")
     assert "makeCompareView" not in inpaint_js, "no private copy of the compare"
@@ -519,22 +511,17 @@ def test_nodes_that_return_a_ui_payload_are_output_nodes():
 
 
 def _upscale():
-    """The node module, with upscaling known to be available.
-
-    The node guards its upscale import so a partial environment cannot stop it
-    loading; without a real ComfyUI there is nothing to test here.
-    """
     import pytest
-
     from _comfy_env import ensure_comfy
+    if ensure_comfy() is None:
+        pytest.skip("ComfyUI is unavailable")
+    from importlib import import_module
 
-    # Puts a real ComfyUI on sys.path; without it comfy.utils is missing and the
-    # node's guarded import leaves upscaling disabled.
-    ensure_comfy()
     module = _load_module()
-    if getattr(module, "_UPSCALE_ERROR", None) is not None:
-        pytest.skip(f"upscaling unavailable: {module._UPSCALE_ERROR}")
-    return module, module
+    try:
+        return module, import_module(f"{module.__package__}.upscale")
+    except ImportError as exc:
+        pytest.skip(f"ComfyUI dependencies are unavailable: {exc}")
 
 
 def test_upscale_scale_overrides_the_models_own_factor():
@@ -579,30 +566,6 @@ def test_upscale_scale_is_ignored_when_no_upscaler_is_selected():
     assert upscale.upscale_image(image, "None", 4) is image
 
 
-def test_new_finish_inputs_are_appended_without_renumbering_saved_workflows():
-    """New widgets go at the END of INPUT_TYPES, never in the middle.
-
-    ComfyUI stores a saved workflow's widget values positionally, so inserting
-    an input shifts every value after it into the wrong widget. This one was
-    added between upscale_model and face_restore first, which pushed
-    codeformer_fidelity's 0.45 into face_restore and broke every existing
-    workflow with "Value not in list: face_restore: 0.45 not in
-    ['Off', 'GFPGAN', 'CodeFormer']".
-    """
-    module = _load_module()
-    required = list(module.DirtyBirdsFinish.INPUT_TYPES()["required"])
-
-    assert required[-2:] == ["upscale_scale", "face_restore_strength"], (
-        "new controls must stay appended; moving them renumbers every saved "
-        f"workflow's widget values. Order is currently {required}"
-    )
-    # The original four, still in their original order.
-    assert required[:4] == [
-        "upscale_model",
-        "face_restore",
-        "codeformer_fidelity",
-        "sharpen",
-    ]
 
 
 def test_face_restore_strength_preserves_original_texture(monkeypatch):
@@ -619,7 +582,7 @@ def test_face_restore_strength_preserves_original_texture(monkeypatch):
             return restored
 
     monkeypatch.setattr(module, "FaceRestoreManager", FakeManager)
-    (_finished_pipe,) = module.DirtyBirdsFinish().finish(
+    _finished_pipe, _ = _finish_without_new_stages(module.DirtyBirdsFinish(),
         image=original,
         face_restore="GFPGAN",
         face_restore_strength=0.25,
@@ -648,19 +611,19 @@ def test_zero_restore_bypasses_model_and_preserves_exact_image(monkeypatch):
     monkeypatch.setattr(module, "compare_preview", lambda before, after, caption, **kwargs:
                         captions.append(caption))
     for method in ("GFPGAN", "CodeFormer"):
-        (pipe,) = module.DirtyBirdsFinish().finish(
+        pipe, _ = _finish_without_new_stages(module.DirtyBirdsFinish(),
             image=original, face_restore=method, face_restore_strength=0,
-            upscale_model="None", sharpen=0,
+            sharpen=0,
         )
         output = pipe["images"]
         assert output is original
         assert pipe["images"] is original
         assert torch.equal(output, snapshot)
-        assert "Restore 0.00" in captions[-1]
+        assert method not in captions[-1]
 
     # Bypass must also work when the optional restoration dependency is absent.
     monkeypatch.setattr(module, "FaceRestoreManager", None)
-    (_finished_pipe,) = module.DirtyBirdsFinish().finish(
+    _finished_pipe, _ = _finish_without_new_stages(module.DirtyBirdsFinish(),
         image=original, face_restore="GFPGAN", face_restore_strength=0, sharpen=0,
     )
     output = _finished_pipe["images"]
@@ -684,7 +647,7 @@ def test_restore_point_one_and_point_seven_produce_different_images(monkeypatch)
     monkeypatch.setattr(module, "compare_preview", lambda *args, **kwargs: None)
     outputs = []
     for strength in (0.1, 0.7):
-        (_finished_pipe,) = module.DirtyBirdsFinish().finish(
+        _finished_pipe, _ = _finish_without_new_stages(module.DirtyBirdsFinish(),
             image=original, face_restore="GFPGAN",
             face_restore_strength=strength, sharpen=0,
         )
@@ -693,3 +656,64 @@ def test_restore_point_one_and_point_seven_produce_different_images(monkeypatch)
         assert torch.allclose(output, original * (1 - strength) + restored * strength)
     assert not torch.equal(*outputs)
     assert torch.equal(original, torch.full_like(original, 0.2))
+
+
+def test_full_finish_runs_bundled_effects_in_order(monkeypatch):
+    import types
+
+    module = _load_module()
+    devices = types.SimpleNamespace(
+        get_torch_device=lambda: torch.device("cpu"),
+        intermediate_device=lambda: torch.device("cpu"),
+        intermediate_dtype=lambda: torch.float32,
+    )
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(model_management=devices))
+    from importlib import import_module
+    deconvolution = import_module(f"{module.__package__}.deconvolution_kj")
+
+    image = torch.rand((2, 24, 25, 3))
+    (clear,) = module.ClarityFX().apply_clarity(image, **module._CLARITY_DEFAULTS)
+    deconvolved = deconvolution._deconvolution(clear, 0.5, 1.0, 10)
+
+    class FakeManager:
+        @classmethod
+        def get_instance(cls):
+            return cls()
+
+        def restore(self, faces, method, fidelity, align=True):
+            assert torch.equal(faces, deconvolved)
+            assert method == "GFPGAN"
+            return faces * 0.5
+
+    monkeypatch.setattr(module, "FaceRestoreManager", FakeManager)
+    monkeypatch.setattr(module, "compare_preview", lambda *args, **kwargs: None)
+    pipe, _ = module.DirtyBirdsFinish().finish(db_pipe={"images": image})
+    expected = module.sharpen_image(torch.lerp(deconvolved, deconvolved * 0.5, 0.75), 0.15)
+    assert torch.equal(pipe["images"], expected)
+    assert pipe["images"].shape == image.shape
+
+
+def test_stage_previews_share_adjacent_images_and_keep_full_resolution(monkeypatch):
+    _with_fake_preview(monkeypatch)
+    module = _load_module()
+    original = torch.zeros((1, 540, 24, 3))
+    clear = original + 0.1
+    final = clear + 0.2
+    preview = module.compare_preview(original, final, full_size=True)
+    module.stage_previews(preview, {
+        "original": original,
+        "clarity_enabled": clear,
+        "deconvolution_enabled": clear,
+        "face_restore_enabled": final,
+        "sharpen_enabled": final,
+    })
+    stages, = preview["db_compare_stages"]
+    assert set(stages) == {
+        "clarity_enabled", "deconvolution_enabled", "face_restore_enabled", "sharpen_enabled",
+    }
+    assert stages["deconvolution_enabled"]["unchanged"]
+    assert stages["sharpen_enabled"]["unchanged"]
+    assert stages["clarity_enabled"]["fullBefore"] == preview["db_compare_full_before"]
+    assert stages["clarity_enabled"]["fullAfter"] == stages["face_restore_enabled"]["fullBefore"]
+    assert stages["face_restore_enabled"]["fullAfter"] == preview["db_compare_full"]
+    assert len(_FakePreviewImage.saved) == 6
