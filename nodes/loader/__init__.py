@@ -204,11 +204,30 @@ async def send_embedding(request):
 # ---------------------------------------------------------------------------
 
 
+def _checkpoint_options():
+    try:
+        return folder_paths.get_filename_list("checkpoints")
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as error:
+        logger.warning("[DirtyBirds] Scanning available checkpoint paths: %s", error)
+
+    _, extensions = folder_paths.folder_names_and_paths["checkpoints"]
+    names = set()
+    for root in folder_paths.get_folder_paths("checkpoints"):
+        for directory, subdirs, files in os.walk(root):
+            subdirs[:] = [name for name in subdirs if name != ".git"]
+            names.update(
+                os.path.relpath(os.path.join(directory, name), root)
+                for name in files
+                if os.path.splitext(name)[1].lower() in extensions
+            )
+    return sorted(names)
+
+
 class DirtyBirdsLoader:
 
     @classmethod
     def INPUT_TYPES(cls):
-        ckpt_list = folder_paths.get_filename_list("checkpoints")
+        ckpt_list = _checkpoint_options()
 
         dims_data = _load_dimensions()
         dim_options = list(dims_data.keys())
@@ -343,6 +362,7 @@ class DirtyBirdsLoader:
         seed = resolved_seed
 
         # ── Checkpoint ──────────────────────────────────────────────────────
+        ckpt_name = incoming.get("db_lineup_checkpoint") or ckpt_name
         ckpt_path = folder_paths.get_full_path("checkpoints", ckpt_name)
         cached = _cache_get(_CHECKPOINT_CACHE, ckpt_path)
         if cached is not None:

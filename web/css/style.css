@@ -1798,19 +1798,12 @@
 
 .db-inpaint-field-label,
 .db-inpaint-hint,
-.db-finish-field-label,
-.db-finish-hint {
+.db-finish-field-label {
   color: #8c8c8c;
   font-size: 9px;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-}
-
-.db-finish-upscale-hint {
-  min-height: 30px;
-  line-height: 1.35;
-  text-transform: none;
 }
 
 /* Dimmed, not hidden: CodeFormer Fidelity only applies to CodeFormer, and a

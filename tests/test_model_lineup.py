@@ -69,6 +69,7 @@ def test_two_checkpoint_lineup_survives_downstream_production_setup():
 
     class LineupLoader:
         def process(self, workflow, ckpt_name, **kwargs):
+            assert "db_lineup_checkpoint" not in kwargs["db_pipe"]
             return {"result": ({**kwargs["db_pipe"], "loader_settings": {}},)}
 
     source = {"seed": 123, "loader_settings": {"positive": "portrait"}}
@@ -77,6 +78,11 @@ def test_two_checkpoint_lineup_survives_downstream_production_setup():
     )
     assert [p["db_lineup_checkpoint"] for p in pipes] == ["one.safetensors", "two.safetensors"]
     assert "db_lineup_checkpoint" not in source
+    next_pipes, = lineup_class(LineupLoader)().build(
+        pipes[0], 1, checkpoint_1="three.safetensors"
+    )
+    assert next_pipes[0]["db_lineup_checkpoint"] == "three.safetensors"
+    assert pipes[0]["db_lineup_checkpoint"] == "one.safetensors"
 
     Loader = loader_class()
     scope = Loader.process.__globals__

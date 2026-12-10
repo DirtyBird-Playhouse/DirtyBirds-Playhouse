@@ -75,6 +75,9 @@ class DirtyBirdsModelLineup:
             f"{settings.get('empty_latent_width', 1024)}x"
             f"{settings.get('empty_latent_height', 1024)}"
         )
+        # Each lineup choice supersedes any selection carried by the source pipe.
+        source_pipe = dict(db_pipe)
+        source_pipe.pop("db_lineup_checkpoint", None)
         loader_kwargs = {
             "dimension": dimension,
             "batch_size": int(settings.get("batch_size", 1) or 1),
@@ -86,7 +89,7 @@ class DirtyBirdsModelLineup:
             "lora_stack": settings.get("lora_stack") or [],
             "pos_embedding": settings.get("db_pos_embedding", ""),
             "neg_embedding": settings.get("db_neg_embedding", ""),
-            "db_pipe": db_pipe,
+            "db_pipe": source_pipe,
         }
 
         rebuilt = []

@@ -365,7 +365,7 @@ def test_generation_setup_rereads_loras_after_saved_widgets_restore():
 
 
 def test_the_fixer_node_is_retired():
-    """Face restore, upscale and sharpen are passes of the ✨ Finish node now.
+    """The current Final Touch stages cover the finishing controls.
 
     The Fixer duplicated the edit surface, and its diffusion path duplicated a
     sampler the Inpainting node already had. Retiring it is what let the vendored
@@ -375,7 +375,7 @@ def test_the_fixer_node_is_retired():
     assert not (ROOT / "web" / "jsdirtybirds_fixer.js").exists()
     assert "fixer" not in read_source(ROOT / "nodes" / "__init__.py")
     finish = read_source(ROOT / "nodes" / "finish" / "__init__.py")
-    for pass_name in ("upscale_image", "FaceRestoreManager", "sharpen_image"):
+    for pass_name in ("ClarityFX", "_deconvolution", "FaceRestoreManager", "sharpen_image"):
         assert pass_name in finish
 
 
